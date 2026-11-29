@@ -2161,4 +2161,115 @@ describe('Diffusion, end to end', () => {
       );
     });
   });
+
+  // ---------------------------------------------------------------------------
+  describe('10. Temps passé (owner 2026-11-29)', () => {
+    // The per-person rate limit: forgotten between heartbeats sent one after another.
+    const forget = async () => {
+      const { TimeSpentService } =
+        await import('../src/time-spent/time-spent.service');
+      app.get<any>(TimeSpentService).lastBeat.clear();
+    };
+    const age = async (userId: string, seconds: number) => {
+      const row = await db.userActivityDay.findFirst({
+        where: { userId },
+        orderBy: { day: 'desc' },
+      });
+      await db.userActivityDay.update({
+        where: { userId_day: { userId, day: row.day } },
+        data: {
+          lastSeenAt: new Date(row.lastSeenAt.getTime() - seconds * 1000),
+        },
+      });
+    };
+    const today = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Douala',
+    }).format(new Date());
+
+    it('aggregates heartbeats per day, never more than the real time', async () => {
+      await forget();
+      await as('agentA').post('/me/activity', { seconds: 60 }).expect(204);
+      await as('agentA').post('/me/activity', { seconds: 60 }).expect(204);
+      await forget();
+      await age(id.agentA, 30);
+      await as('agentA').post('/me/activity', { seconds: 60 }).expect(204);
+      await forget();
+      await age(id.agentA, 600);
+      await as('agentA').post('/me/activity', { seconds: 900 }).expect(204);
+      const rows = await db.userActivityDay.findMany({
+        where: { userId: id.agentA },
+      });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        companyId: id.companyA,
+        activeSeconds: 150,
+      });
+      await as('agentA').post('/me/activity', { seconds: -1 }).expect(400);
+    });
+
+    it('does not count a platform administrator signed in as the person', async () => {
+      await forget();
+      const imp = await signer.signIn(id.respA, {
+        tenantAdmin: true,
+        impersonator: {
+          id: randomUUID(),
+          name: 'Support',
+          email: 's@e2e.test',
+        },
+      });
+      await request(app.getHttpServer())
+        .post('/api/v1/me/activity')
+        .set('Cookie', `creapp_access=${imp}`)
+        .send({ seconds: 60 })
+        .expect(204);
+      expect(
+        await db.userActivityDay.count({ where: { userId: id.respA } }),
+      ).toBe(0);
+    });
+
+    it('lists the period totals to user.read + audit.read holders only', async () => {
+      const res = await as('respA')
+        .get(`/time-spent?from=${today}&to=${today}`)
+        .expect(200);
+      expect(
+        res.body.items.find((i: any) => i.userId === id.agentA),
+      ).toMatchObject({ activeSeconds: 150, activeDays: 1 });
+      const before = await as('respA')
+        .get('/time-spent?from=2020-01-01&to=2020-01-31')
+        .expect(200);
+      expect(
+        before.body.items.find((i: any) => i.userId === id.agentA),
+      ).toMatchObject({ activeSeconds: 0, lastActivityAt: expect.any(String) });
+      const sheet = await as('respA')
+        .get(`/time-spent/users/${id.agentA}?from=${today}&to=${today}`)
+        .expect(200);
+      expect(sheet.body).toMatchObject({
+        totalSeconds: 150,
+        activeDays: 1,
+        averageSeconds: 150,
+      });
+      await as('agentA').get('/time-spent').expect(403);
+      // Company B sees none of company A's people.
+      const other = await as('respB').get('/time-spent').expect(200);
+      expect(other.body.items.some((i: any) => i.userId === id.agentA)).toBe(
+        false,
+      );
+    });
+
+    it('answers the core (app-admin/activity), to app-admin tokens only', async () => {
+      await as('respA').get('/app-admin/activity').expect(401);
+      const res = await request(app.getHttpServer())
+        .get(`/api/v1/app-admin/activity?from=${today}&to=${today}`)
+        .set('Authorization', `Bearer ${signer.appAdmin(id.companyA)}`)
+        .expect(200);
+      expect(res.body.items).toEqual([
+        expect.objectContaining({ userId: id.agentA, activeSeconds: 150 }),
+      ]);
+      const sheet = await request(app.getHttpServer())
+        .get(`/api/v1/app-admin/users/${id.agentA}/activity`)
+        .set('Authorization', `Bearer ${signer.appAdmin(id.companyA)}`)
+        .expect(200);
+      expect(sheet.body.totalSeconds).toBe(150);
+    });
+  });
 });

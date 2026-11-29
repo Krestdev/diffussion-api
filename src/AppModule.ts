@@ -1,4 +1,5 @@
 import { Module, NestModule, MiddlewareConsumer } from '@nestjs/common';
+import { TimeSpentModule } from './time-spent/time-spent.controller';
 import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
@@ -75,6 +76,8 @@ import { SupportModule } from './support/support.module';
     DashboardModule,
     // The core's "Accueil du portail": what waits for the person (GET /api/v1/portal/summary, C6).
     PortalModule,
+    // « Temps passé » (owner 2026-11-29): heartbeats, the users table, contract C10.
+    TimeSpentModule,
     SupportModule,
     RealtimeModule,
     // The Whass AI assistant's door into the API (POST /api/v1/mcp), MCP_TOOL_LEVELS.

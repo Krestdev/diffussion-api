@@ -117,6 +117,7 @@ model User {
   subscriptions           InstructionSubscription[]
   notificationPreferences NotificationPreference[]
   pushSubscriptions       PushSubscription[]
+  activityDays            UserActivityDay[]
 
   managedCompanies               Company[]               @relation("CompanyManager")
   responsibleDossiers        Dossier[]            @relation("DossierResponsible")
@@ -178,6 +179,7 @@ model Company {
 
   responsible        User?                       @relation("CompanyManager", fields: [responsibleId], references: [id])
   users              User[]                      @relation("CompanyUsers")
+  activityDays       UserActivityDay[]
   roles              Role[]
   effetTypes         EffetType[]
   canals             Canal[]
@@ -1466,6 +1468,30 @@ model NotificationPreference {
 
   @@id([userId, type])
   @@map("notification_preference")
+}
+
+/// Time spent in Diffusion (owner 2026-11-29, « Temps passé »): one row per person per day of the
+/// company's time zone (Africa/Douala), credited by the tabs' heartbeats (only while a tab is
+/// visible and the person active; several tabs never count more than the wall-clock time). The
+/// core's console reads it (app-admin/activity) and adds the other apps'. Kept for good (one small
+/// row per person per day). Never shown to Whass.
+model UserActivityDay {
+  companyId     String
+  userId        String
+  /// The calendar day in the company's time zone.
+  day           DateTime @db.Date
+  activeSeconds Int      @default(0)
+  /// Separate visits: a heartbeat after more than 30 minutes without one starts a new one.
+  sessions      Int      @default(1)
+  firstSeenAt   DateTime
+  lastSeenAt    DateTime
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, day])
+  @@index([companyId, day])
+  @@map("user_activity_day")
 }
 
 /// A browser receiving the person's notifications as Web Push while no Diffusion tab is open
