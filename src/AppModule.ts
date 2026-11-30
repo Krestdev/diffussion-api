@@ -1,5 +1,4 @@
 import { Module, NestModule, MiddlewareConsumer } from '@nestjs/common';
-import { TimeSpentModule } from './time-spent/time-spent.controller';
 import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule } from '@nestjs/config';
 import { ScheduleModule } from '@nestjs/schedule';
@@ -29,6 +28,8 @@ import { MailModule } from './mail/mail.module';
 import { McpModule } from './mcp/mcp.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { PortalModule } from './portal/portal.module';
+// After the core and auth modules: the guards' imports resolve in that order (ESM cycle).
+import { TimeSpentModule } from './time-spent/time-spent.controller';
 import { RealtimeModule } from './realtime/realtime.module';
 import { ReferentialsModule } from './referentials/referentials.module';
 import { StorageModule } from './storage/storage.module';

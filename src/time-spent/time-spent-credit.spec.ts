@@ -2,6 +2,8 @@ import {
   applyHeartbeat,
   countsForPerson,
   HEARTBEAT_SECONDS,
+  retentionCutoff,
+  validZone,
   secondsSinceMidnight,
   summarize,
 } from './time-spent-credit';
@@ -123,5 +125,27 @@ describe('summarize', () => {
       activeDays: 0,
       averageSeconds: 0,
     });
+  });
+});
+
+describe('retention (24 months)', () => {
+  it('keeps the same day 24 months back, the month end when it has no such day', () => {
+    expect(retentionCutoff(at('2026-11-30T10:00:00Z'))).toBe('2024-11-30');
+    expect(retentionCutoff(at('2026-03-31T10:00:00Z'))).toBe('2024-03-31');
+    // 29 February 2028 → 28 February 2026.
+    expect(retentionCutoff(at('2028-02-29T10:00:00Z'))).toBe('2026-02-28');
+  });
+
+  it("reads today in the company's zone", () => {
+    // 23:30 UTC on 31 Dec is 1 January in Douala.
+    expect(retentionCutoff(at('2026-12-31T23:30:00Z'))).toBe('2025-01-01');
+  });
+});
+
+describe('validZone', () => {
+  it('keeps a known IANA zone and falls back to Douala otherwise', () => {
+    expect(validZone('Europe/Paris')).toBe('Europe/Paris');
+    expect(validZone('Mars/Olympus')).toBe('Africa/Douala');
+    expect(validZone(null)).toBe('Africa/Douala');
   });
 });

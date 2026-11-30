@@ -36,12 +36,25 @@ function fakeDb() {
       return Promise.resolve();
     },
   };
+  const zones: Record<string, string> = {};
   const db = {
-    userActivityDay: table,
+    company: {
+      findUnique: ({ where }: { where: { id: string } }) =>
+        Promise.resolve(zones[where.id] ? { timeZone: zones[where.id] } : null),
+    },
+    userActivityDay: {
+      ...table,
+      deleteMany: ({ where }: { where: { day: { lt: Date } } }) => {
+        const before = rows.length;
+        for (let i = rows.length - 1; i >= 0; i--)
+          if (rows[i].day < where.day.lt) rows.splice(i, 1);
+        return Promise.resolve({ count: before - rows.length });
+      },
+    },
     $transaction: (fn: (tx: unknown) => Promise<void>) =>
       fn({ ...db, $queryRaw: () => Promise.resolve([]) }),
   };
-  return { db: db as unknown as DatabaseService, rows };
+  return { db: db as unknown as DatabaseService, rows, zones };
 }
 
 describe('TimeSpentService.heartbeat', () => {
@@ -111,5 +124,38 @@ describe('TimeSpentService.heartbeat', () => {
       ),
     ).toBe(false);
     expect(rows).toHaveLength(0);
+  });
+});
+
+describe('TimeSpentService, company zone and retention', () => {
+  const person = { sub: 'u2', companyId: 'c2', impersonator: null };
+
+  it("counts the days in the company's own time zone", async () => {
+    const { db, rows, zones } = fakeDb();
+    zones.c2 = 'Pacific/Kiritimati';
+    const service = new TimeSpentService(db);
+    // 11:00 UTC on 29 November is already 30 November at UTC+14.
+    await service.heartbeat(person, [], 60, new Date('2026-11-29T11:00:00Z'));
+    expect(rows[0].day.toISOString().slice(0, 10)).toBe('2026-11-30');
+  });
+
+  it('purges the days older than 24 months, keeps the others', async () => {
+    const { db, rows } = fakeDb();
+    const service = new TimeSpentService(db);
+    const row = (day: string) => ({
+      companyId: 'c2',
+      userId: 'u2',
+      day: new Date(`${day}T00:00:00.000Z`),
+      activeSeconds: 60,
+      sessions: 1,
+      firstSeenAt: new Date(),
+      lastSeenAt: new Date(),
+    });
+    rows.push(row('2024-11-29'), row('2024-11-30'), row('2026-01-01'));
+    expect(await service.purge(new Date('2026-11-30T10:00:00Z'))).toBe(1);
+    expect(rows.map((r) => r.day.toISOString().slice(0, 10))).toEqual([
+      '2024-11-30',
+      '2026-01-01',
+    ]);
   });
 });

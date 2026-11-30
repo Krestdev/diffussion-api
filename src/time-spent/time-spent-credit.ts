@@ -25,6 +25,35 @@ export const NEW_SESSION_GAP_SECONDS = 30 * 60;
 /** Heartbeats of one person closer than this are dropped before reaching the database. */
 export const MIN_HEARTBEAT_GAP_MS = 5_000;
 
+/** How long the daily rows are kept (owner 2026-11-30): 24 months, purged every night. */
+export const RETENTION_MONTHS = 24;
+
+/** The first day kept ("YYYY-MM-DD"): rows of earlier days are purged. */
+export function retentionCutoff(
+  now: Date,
+  timeZone: string = COMPANY_TIME_ZONE,
+): string {
+  const [year, month, day] = dayInZone(now, timeZone).split('-').map(Number);
+  const back = new Date(Date.UTC(year, month - 1 - RETENTION_MONTHS, 1));
+  // The same day of the month, or the month's last day (29 February…).
+  const last = new Date(
+    Date.UTC(back.getUTCFullYear(), back.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  back.setUTCDate(Math.min(day, last));
+  return back.toISOString().slice(0, 10);
+}
+
+/** A time zone the runtime knows, else the companies' default. */
+export function validZone(zone: string | null | undefined): string {
+  if (!zone) return COMPANY_TIME_ZONE;
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: zone });
+    return zone;
+  } catch {
+    return COMPANY_TIME_ZONE;
+  }
+}
+
 export interface ActivityDayState {
   activeSeconds: number;
   sessions: number;

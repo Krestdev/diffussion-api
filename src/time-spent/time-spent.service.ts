@@ -1,12 +1,18 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { DatabaseService } from '../database/database.service';
 import {
   applyHeartbeat,
   countsForPerson,
   dayInZone,
   MIN_HEARTBEAT_GAP_MS,
+  retentionCutoff,
   summarize,
+  validZone,
 } from './time-spent-credit';
+
+/** A company's time zone is read again after this long (the directory sync may change it). */
+const ZONE_TTL_MS = 10 * 60_000;
 
 export interface TimeSpentPeriod {
   from?: string;
@@ -57,6 +63,8 @@ const dayRange = ({ from, to }: TimeSpentPeriod) =>
 export class TimeSpentService {
   /** Last accepted heartbeat per person on this instance (cheap per-person rate limit). */
   private readonly lastBeat = new Map<string, number>();
+  private readonly zones = new Map<string, { zone: string; at: number }>();
+  private readonly logger = new Logger(TimeSpentService.name);
 
   constructor(private readonly db: DatabaseService) {}
 
@@ -81,10 +89,11 @@ export class TimeSpentService {
 
     const userId = user.sub;
     const companyId = user.companyId!;
+    const zone = await this.zoneOf(companyId, now);
     await this.db.$transaction(async (tx) => {
       // One person's heartbeats (several tabs, several instances) are credited one at a time.
       await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${`activity:${userId}`}))`;
-      const day = dayDate(dayInZone(now));
+      const day = dayDate(dayInZone(now, zone));
       const previous = await tx.userActivityDay.findUnique({
         where: { userId_day: { userId, day } },
         select: {
@@ -94,7 +103,7 @@ export class TimeSpentService {
           lastSeenAt: true,
         },
       });
-      const { next } = applyHeartbeat(previous, claimed, now);
+      const { next } = applyHeartbeat(previous, claimed, now, zone);
       await tx.userActivityDay.upsert({
         where: { userId_day: { userId, day } },
         create: { companyId, userId, day, ...next },
@@ -102,6 +111,45 @@ export class TimeSpentService {
       });
     });
     return true;
+  }
+
+  /**
+   * Owner 2026-11-30: the daily rows are kept 24 months. Every night, rows of days before the
+   * cutoff are deleted (every company; the cutoff is read on Douala time, a day's slack at most).
+   */
+  @Cron('30 3 * * *', { timeZone: 'Africa/Douala' })
+  async nightlyPurge(): Promise<void> {
+    try {
+      const removed = await this.purge();
+      if (removed) this.logger.log(`Time spent: ${removed} old day(s) purged`);
+    } catch (error) {
+      this.logger.error(
+        'Time spent purge failed',
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+  }
+
+  /** Deletes the rows older than RETENTION_MONTHS; returns how many. */
+  async purge(now: Date = new Date()): Promise<number> {
+    const { count } = await this.db.userActivityDay.deleteMany({
+      where: { day: { lt: dayDate(retentionCutoff(now)) } },
+    });
+    return count;
+  }
+
+  /** The company's time zone (company.timeZone, from the core), cached a few minutes. */
+  private async zoneOf(companyId: string, now: Date): Promise<string> {
+    const known = this.zones.get(companyId);
+    if (known && now.getTime() - known.at < ZONE_TTL_MS) return known.zone;
+    const company = await this.db.company.findUnique({
+      where: { id: companyId },
+      select: { timeZone: true },
+    });
+    const zone = validZone(company?.timeZone);
+    if (this.zones.size > 1_000) this.zones.clear();
+    this.zones.set(companyId, { zone, at: now.getTime() });
+    return zone;
   }
 
   /** Everyone's time in the company over the days (both included; none: since the start). */

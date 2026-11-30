@@ -47,6 +47,8 @@ export interface CoreCompany {
   name: string;
   slug: string;
   status: 'ACTIVE' | 'SUSPENDED';
+  /** The company's time zone (IANA), « Temps passé »'s days; absent from older cores. */
+  timeZone?: string;
 }
 
 export interface SyncResult {
@@ -261,6 +263,8 @@ export async function upsertCompany(
         ? CompanyStatus.ACTIVE
         : CompanyStatus.INACTIVE,
     coreSyncedAt: now,
+    // « Temps passé »'s days follow the company's zone (owner 2026-11-30).
+    ...(company.timeZone ? { timeZone: company.timeZone.slice(0, 60) } : {}),
   };
   let exists = !!(await tx.company.findUnique({
     where: { id: company.id },
