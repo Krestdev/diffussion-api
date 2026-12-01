@@ -47,6 +47,17 @@ export class AppAdminController {
     private readonly directory: DirectorySyncService,
   ) {}
 
+  /**
+   * The core's push (owner 2026-12-01): a company's directory changed; Diffusion syncs within
+   * seconds (5 s apart at most, with a trailing sync). 202 at once; polling stays the fallback.
+   */
+  @Post('directory/changed')
+  @HttpCode(HttpStatus.ACCEPTED)
+  directoryChanged(): { accepted: true } {
+    this.directory.directoryChanged();
+    return { accepted: true };
+  }
+
   @Get('permissions')
   permissions(): PermissionCatalogView {
     return this.roles.catalog();

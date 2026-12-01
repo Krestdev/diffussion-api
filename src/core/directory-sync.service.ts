@@ -87,6 +87,7 @@ export class DirectorySyncService
   private timer: NodeJS.Timeout | null = null;
   private running: Promise<SyncResult> | null = null;
   private lastRun = 0;
+  private trailing: NodeJS.Timeout | null = null;
   /** Bumped after each applied directory: caches keyed on people are dropped. */
   generation = 0;
 
@@ -115,32 +116,66 @@ export class DirectorySyncService
 
   onModuleDestroy(): void {
     if (this.timer) clearInterval(this.timer);
+    if (this.trailing) clearTimeout(this.trailing);
   }
 
-  /** For a token naming an unknown person: one sync, unless one ran a moment ago. */
+  /**
+   * For a token naming an unknown person, and for the core's push (directoryChanged): one sync,
+   * unless one ran a moment ago; then one more once the gap has passed, so that a change made
+   * during the gap (or during the running sync) is not lost.
+   */
   async syncSoon(): Promise<void> {
     if (!this.core.configured) return;
     if (this.running) {
       await this.running.catch(() => undefined);
+      // The running sync may have read the directory before the change.
+      this.syncLater();
       return;
     }
-    if (Date.now() - this.lastRun < ON_DEMAND_GAP_MS) return;
+    if (Date.now() - this.lastRun < ON_DEMAND_GAP_MS) {
+      this.syncLater();
+      return;
+    }
     await this.sync().catch(() => undefined);
+  }
+
+  /**
+   * The core's push (app-admin POST /directory/changed, owner 2026-12-01): the directory
+   * changed, sync within seconds. Not awaited: the core gets its 202 at once.
+   */
+  directoryChanged(): void {
+    void this.syncSoon().catch(() => undefined);
+  }
+
+  /** One trailing sync once the on-demand gap has passed (at most one waiting). */
+  private syncLater(): void {
+    if (this.trailing) return;
+    const wait = Math.max(ON_DEMAND_GAP_MS - (Date.now() - this.lastRun), 0);
+    this.trailing = setTimeout(() => {
+      this.trailing = null;
+      void this.sync().catch(() => undefined);
+    }, wait);
+    this.trailing.unref?.();
   }
 
   /** Reads the directory and applies it when it changed. One at a time. */
   sync(): Promise<SyncResult> {
     this.running ??= (async () => {
+      const started = Date.now();
       try {
         const directory = await this.core.directory(this.version);
-        if (!directory) return { applied: false, companies: 0, users: 0 };
+        if (!directory) {
+          this.reportStatus(true, started);
+          return { applied: false, companies: 0, users: 0 };
+        }
         const result = await this.apply(directory);
         this.version = directory.version;
+        this.reportStatus(true, started);
         return result;
       } catch (error) {
-        this.logger.warn(
-          `directory sync failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        this.logger.warn(`directory sync failed: ${message}`);
+        this.reportStatus(false, started, message);
         throw error;
       } finally {
         this.lastRun = Date.now();
@@ -148,6 +183,29 @@ export class DirectorySyncService
       }
     })();
     return this.running;
+  }
+
+  /**
+   * Tells the core how the attempt went (its console's « Synchronisation » card). Not awaited;
+   * a failure to report is only logged. Never from the tests (they must not reach a real core).
+   */
+  private reportStatus(ok: boolean, started: number, error?: string): void {
+    if (!this.core.configured || this.config.get('NODE_ENV') === 'test') return;
+    void this.core
+      .reportSyncStatus({
+        ok,
+        ...(ok && this.version ? { version: this.version } : {}),
+        ...(error ? { error: error.slice(0, 300) } : {}),
+        at: new Date().toISOString(),
+        durationMs: Date.now() - started,
+        intervalSeconds: this.config.get('CORE_SYNC_SECONDS'),
+        push: true,
+      })
+      .catch((failure: unknown) =>
+        this.logger.warn(
+          `sync status not reported: ${failure instanceof Error ? failure.message : String(failure)}`,
+        ),
+      );
   }
 
   /** Applies a whole directory in one transaction (also used by the tests). */

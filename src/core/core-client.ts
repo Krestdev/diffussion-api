@@ -136,6 +136,33 @@ export class CoreClient {
   }
 
   /**
+   * How the last directory sync went (the core's console « Synchronisation »): after every
+   * attempt, applied, unchanged (304) or failed. `push`: Diffusion serves the core's push.
+   */
+  async reportSyncStatus(body: {
+    ok: boolean;
+    version?: string;
+    error?: string;
+    at: string;
+    durationMs?: number;
+    intervalSeconds?: number;
+    push?: boolean;
+  }): Promise<void> {
+    const res = await this.call('/api/v1/apps/self/directory/status', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${this.config.get('CORE_APP_KEY')}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    // An older core has no such route (404): nothing to report to.
+    if (!res.ok && res.status !== 404) {
+      throw new CoreUnavailableError(`sync status: ${res.status}`);
+    }
+  }
+
+  /**
    * A company's access events (sign-ins, wrong passwords, locks, new devices,
    * timed-out sessions, people/role/security actions in the core), newest first.
    */
