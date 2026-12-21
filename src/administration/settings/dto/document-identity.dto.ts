@@ -8,16 +8,17 @@ const toBoolean = ({ value }: { value: unknown }) =>
 
 /**
  * PATCH /settings/document-identity — multipart (with a `logo` file: PNG or
- * SVG, 2 MB at most) or JSON (colours only).
+ * SVG, 2 MB at most, and/or an `analysisBackground` file: PDF, PNG or JPEG,
+ * 5 MB at most) or JSON (colours only).
  */
 export class UpdateDocumentIdentityDto {
   @ApiPropertyOptional({
     description:
-      "This site's identity. Left out: the caller's site when they manage only one; the common one for a platform administrator",
+      "This company's identity. Left out: the caller's company when they manage only one; the common one for a platform administrator",
   })
   @IsOptional()
-  @IsUUID('4')
-  siteId?: string;
+  @IsUUID('all')
+  companyId?: string;
 
   @ApiPropertyOptional({ example: '#7C3AED' })
   @IsOptional()
@@ -40,7 +41,7 @@ export class UpdateDocumentIdentityDto {
 
   @ApiPropertyOptional({
     description:
-      'A site gives its own identity up, to inherit the common one again',
+      'A company gives its own identity up, to inherit the common one again',
   })
   @IsOptional()
   @Transform(toBoolean)
@@ -56,7 +57,7 @@ export class UpdateDocumentIdentityDto {
   logo?: unknown;
 
   @ApiPropertyOptional({
-    description: 'true: remove the current analysis background PDF',
+    description: "true: remove the current fiche d'analyse background",
   })
   @IsOptional()
   @Transform(toBoolean)
@@ -66,7 +67,8 @@ export class UpdateDocumentIdentityDto {
   @ApiPropertyOptional({
     type: 'string',
     format: 'binary',
-    description: 'PDF, PNG or JPEG used as background for each page of the fiche d\'analyse, 5 MB at most',
+    description:
+      "The fiche d'analyse's background, drawn behind every page: an A4 PDF, PNG or JPEG, 5 MB at most",
   })
   @IsOptional()
   analysisBackground?: unknown;

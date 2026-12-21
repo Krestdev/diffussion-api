@@ -8,14 +8,18 @@ import { DbLogger } from './logging/db.logger';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { ClsService } from 'nestjs-cls';
 import { corsOrigins } from './common/cors';
+import { API_PREFIX, API_PREFIX_OPTIONS } from './common/api-prefix';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { bufferLogs: true });
   app.useLogger(app.get(DbLogger));
+  // Every route under /api/v1, as EXPENZO and the core (the core's console calls
+  // /api/v1/app-admin/...). The root stays where the health check reads it.
+  app.setGlobalPrefix(API_PREFIX, API_PREFIX_OPTIONS);
 
-  // The Next.js frontend runs on a different origin (localhost:4000) and
-  // sends the JWT as an Authorization header, not a cookie, but the
-  // preflight still needs an explicit allow-list.
+  // The UI calls this API through its own origin (Next rewrite of /api/v1, as
+  // EXPENZO), so browsers never reach it directly; CORS stays for the listed
+  // origins only, with the core's access cookie (creapp_access).
   app.enableCors({
     origin: corsOrigins(),
     credentials: true,
@@ -40,11 +44,13 @@ async function bootstrap() {
     .setTitle('Diffusion API')
     .setDescription('API documentation for the Diffusion service')
     .setVersion('1.0')
+    .addCookieAuth('creapp_access')
     .addBearerAuth()
     .build();
   const swaggerDocument = SwaggerModule.createDocument(app, swaggerConfig);
   SwaggerModule.setup('api', app, swaggerDocument);
 
-  await app.listen(process.env.PORT ?? 8000);
+  // 4000 when PORT is unset, as EXPENZO's API (the Dockerfile exposes the same port).
+  await app.listen(process.env.PORT ?? 4000);
 }
 void bootstrap();

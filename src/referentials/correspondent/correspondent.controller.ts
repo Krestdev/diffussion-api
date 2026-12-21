@@ -14,11 +14,11 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
-import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
-import { JwtPayload } from '../../auth/types/jwt-payload.type';
-import { PermissionGuard } from '../../auth/rbac/permission.guard';
-import { PermissionCode } from '../../auth/rbac/rbac.constants';
-import { RequirePermission } from '../../auth/rbac/require-permission.decorator';
+import { CoreAuthGuard } from '../../auth/guards/core-auth.guard';
+import { AuthUser } from '../../auth/types/auth-user.type';
+import { PermissionsGuard } from '../../auth/access/permissions.guard';
+import { Permission } from '../../auth/permissions';
+import { RequirePermissions } from '../../auth/access/decorators';
 import { PaginationQueryDto } from '../../common/dto/pagination.query.dto';
 import { CorrespondantService } from './correspondent.service';
 import {
@@ -31,33 +31,33 @@ import { UpdateCorrespondantDto } from './dto/update-correspondent.dto';
 
 @ApiTags('correspondents')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard, PermissionGuard)
+@UseGuards(CoreAuthGuard, PermissionsGuard)
 @Controller('correspondents')
 export class CorrespondantController {
   constructor(private readonly correspondentService: CorrespondantService) {}
 
   @Post()
-  @RequirePermission(PermissionCode.CorrespondentCreate)
-  create(@Body() dto: CreateCorrespondentDto, @CurrentUser() user: JwtPayload) {
+  @RequirePermissions(Permission.CORRESPONDENT_CREATE)
+  create(@Body() dto: CreateCorrespondentDto, @CurrentUser() user: AuthUser) {
     return this.correspondentService.create(dto, user.sub);
   }
 
-  // The caller's own site's correspondents — every site's for a platform
-  // administrator (optionally ?siteId=).
+  // The caller's own company's correspondents — every company's for a platform
+  // administrator (optionally ?companyId=).
   @Get()
-  @RequirePermission(PermissionCode.CorrespondentRead)
+  @RequirePermissions(Permission.CORRESPONDENT_READ)
   findAll(
     @Query() query: FindCorrespondantsQueryDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.correspondentService.findAll(query, user.sub);
   }
 
   @Get(':uuid')
-  @RequirePermission(PermissionCode.CorrespondentRead)
+  @RequirePermissions(Permission.CORRESPONDENT_READ)
   findOne(
     @Param('uuid', ParseUUIDPipe) uuid: string,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.correspondentService.findOne(uuid, user.sub);
   }
@@ -66,38 +66,38 @@ export class CorrespondantController {
   update(
     @Param('uuid', ParseUUIDPipe) uuid: string,
     @Body() dto: UpdateCorrespondantDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.correspondentService.update(uuid, dto, user.sub);
   }
 
   @Get(':uuid/contacts')
-  @RequirePermission(PermissionCode.CorrespondentRead)
+  @RequirePermissions(Permission.CORRESPONDENT_READ)
   findContacts(
     @Param('uuid', ParseUUIDPipe) uuid: string,
     @Query() query: PaginationQueryDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.correspondentService.findContacts(uuid, query, user.sub);
   }
 
   @Post(':uuid/contacts')
-  @RequirePermission(PermissionCode.CorrespondentUpdate)
+  @RequirePermissions(Permission.CORRESPONDENT_UPDATE)
   createContact(
     @Param('uuid', ParseUUIDPipe) uuid: string,
     @Body() dto: CreateCorrespondentContactDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.correspondentService.createContact(uuid, dto, user.sub);
   }
 
   @Patch(':uuid/contacts/:contactId')
-  @RequirePermission(PermissionCode.CorrespondentUpdate)
+  @RequirePermissions(Permission.CORRESPONDENT_UPDATE)
   updateContact(
     @Param('uuid', ParseUUIDPipe) uuid: string,
     @Param('contactId', ParseUUIDPipe) contactId: string,
     @Body() dto: UpdateCorrespondentContactDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.correspondentService.updateContact(
       uuid,
@@ -108,22 +108,22 @@ export class CorrespondantController {
   }
 
   @Delete(':uuid/contacts/:contactId')
-  @RequirePermission(PermissionCode.CorrespondentUpdate)
+  @RequirePermissions(Permission.CORRESPONDENT_UPDATE)
   @HttpCode(HttpStatus.NO_CONTENT)
   removeContact(
     @Param('uuid', ParseUUIDPipe) uuid: string,
     @Param('contactId', ParseUUIDPipe) contactId: string,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.correspondentService.removeContact(uuid, contactId, user.sub);
   }
 
   @Delete(':uuid')
-  @RequirePermission(PermissionCode.CorrespondentArchive)
+  @RequirePermissions(Permission.CORRESPONDENT_ARCHIVE)
   @HttpCode(HttpStatus.NO_CONTENT)
   remove(
     @Param('uuid', ParseUUIDPipe) uuid: string,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.correspondentService.remove(uuid, user.sub);
   }

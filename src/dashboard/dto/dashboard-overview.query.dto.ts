@@ -10,7 +10,7 @@ import {
   IsUUID,
   ValidateIf,
 } from 'class-validator';
-import { CourrierDirection } from '../../../generated/prisma/client';
+import { CourrierDirection } from '../../generated/prisma/client';
 
 // "a,b" -> ['a', 'b'] (also accepts the repeated ?x=a&x=b form).
 const commaList = ({ value }: { value: unknown }) =>
@@ -48,9 +48,9 @@ export const EXPORT_SECTIONS = [
 export type ExportSection = (typeof EXPORT_SECTIONS)[number];
 
 export class DashboardOverviewQueryDto {
-  @ApiProperty({ description: 'The site shown — never any other' })
-  @IsUUID('4')
-  siteId!: string;
+  @ApiProperty({ description: 'The company shown — never any other' })
+  @IsUUID('all')
+  companyId!: string;
 
   @ApiPropertyOptional({ enum: OVERVIEW_PERIODS, default: '30d' })
   @IsOptional()
@@ -85,25 +85,25 @@ export class DashboardOverviewQueryDto {
   @Transform(commaList)
   @IsArray()
   @ArrayMaxSize(100)
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   projectIds?: string[];
 
   @ApiPropertyOptional({ description: 'A contract id or a dossier id' })
   @IsOptional()
-  @IsUUID('4')
+  @IsUUID('all')
   contractOrDossierId?: string;
 
   @ApiPropertyOptional({
     description:
-      'A team: the id of one of the site roles listed in `teams`. Effets whose person in charge or supervisor holds it',
+      'A team: the id of one of the company roles listed in `teams`. Effets whose person in charge or supervisor holds it',
   })
   @IsOptional()
-  @IsUUID('4')
+  @IsUUID('all')
   team?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
-  @IsUUID('4')
+  @IsUUID('all')
   supervisorId?: string;
 
   @ApiPropertyOptional({ description: 'Comma-separated effet type ids' })
@@ -111,7 +111,7 @@ export class DashboardOverviewQueryDto {
   @Transform(commaList)
   @IsArray()
   @ArrayMaxSize(100)
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   typeIds?: string[];
 
   @ApiPropertyOptional({ enum: CourrierDirection })

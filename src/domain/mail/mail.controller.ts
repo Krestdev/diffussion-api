@@ -27,16 +27,17 @@ import {
 } from '../../common/utils/attachment-upload';
 import { RestoreNoteDto } from '../../common/dto/restore-note.dto';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
-import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
-import { PermissionGuard } from '../../auth/rbac/permission.guard';
-import { PermissionCode } from '../../auth/rbac/rbac.constants';
-import { RequirePermission } from '../../auth/rbac/require-permission.decorator';
+import { CoreAuthGuard } from '../../auth/guards/core-auth.guard';
+import { PermissionsGuard } from '../../auth/access/permissions.guard';
+import { Permission } from '../../auth/permissions';
 import {
-  SiteScope,
+  RequireAnyPermission,
+  RequirePermissions,
+  SameCompany,
   fromBody,
   fromParam,
-} from '../../auth/rbac/site-scope.decorator';
-import { JwtPayloadWithRefreshToken } from '../../auth/types/jwt-payload.type';
+} from '../../auth/access/decorators';
+import { AuthUser } from '../../auth/types/auth-user.type';
 import { SetAccessDto } from '../../common/dto/access.dto';
 import { SetOwnerDto } from '../../common/dto/set-owner.dto';
 import { ArchiveReasonDto } from '../../common/dto/archive-reason.dto';
@@ -53,21 +54,22 @@ import { FindOutgoingMailsQueryDto } from './dto/find-outgoing-mails.query.dto';
 import { RequestCorrectionsDto } from './dto/request-corrections.dto';
 import { UpdateMailDto } from './dto/update-mail.dto';
 import { DispatchMailDto } from './dto/dispatch-mail.dto';
+import { RejectDispatchDto } from './dto/reject-dispatch.dto';
 import { AssignSupervisorDto } from './dto/assign-supervisor.dto';
 import { MailService } from './mail.service';
 
 @ApiTags('courriers')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard, PermissionGuard)
-// Permissions are checked at the site of the targeted resource.
-@SiteScope(fromParam('courrier'))
+@UseGuards(CoreAuthGuard, PermissionsGuard)
+// The targeted effet must belong to the person's company.
+@SameCompany(fromParam('courrier'))
 @Controller('courriers')
 export class MailController {
   constructor(private readonly mailService: MailService) {}
 
   @Post()
-  @RequirePermission(PermissionCode.CourrierRegisterEntrant)
-  @SiteScope(fromBody('dossier', 'dossierId'))
+  @RequirePermissions(Permission.INCOMING_CREATE)
+  @SameCompany(fromBody('dossier', 'dossierId'))
   @ApiConsumes('multipart/form-data', 'application/json')
   @ApiBody({
     schema: {
@@ -102,7 +104,7 @@ export class MailController {
   @UseInterceptors(FilesInterceptor('files', 10, attachmentUploadOptions()))
   create(
     @Body() dto: CreateMailDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
     @UploadedFiles() files?: Express.Multer.File[],
   ) {
     return this.mailService.create(dto, user.sub, files);
@@ -111,57 +113,54 @@ export class MailController {
   // Sortant draft from its subject alone — returns its generated number,
   // in BROUILLON; the rest is filled in through PATCH /courriers/:id.
   @Post('sortants')
-  @RequirePermission(PermissionCode.CourrierWriteSortant)
+  @RequirePermissions(Permission.OUTGOING_CREATE)
   createOutgoing(
     @Body() dto: CreateOutgoingMailDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.createOutgoingDraft(dto, user.sub);
   }
 
-  // Only what the caller may see: their sites' effets (see
+  // Only what the caller may see: their companies' effets (see
   // visibleMailsWhere), like the entrants / sortants lists.
   @Get()
-  @RequirePermission(PermissionCode.CourrierRead)
-  findAll(
-    @Query() query: FindMailsQueryDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
-  ) {
+  @RequireAnyPermission(Permission.INCOMING_READ, Permission.OUTGOING_READ)
+  findAll(@Query() query: FindMailsQueryDto, @CurrentUser() user: AuthUser) {
     return this.mailService.findAll(query, user.sub);
   }
 
   // Declared before @Get(':id') so "entrants" isn't parsed as an id.
   @Get('entrants')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequirePermissions(Permission.INCOMING_READ)
   findIncoming(
     @Query() query: FindIncomingMailsQueryDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.findIncoming(query, user.sub);
   }
 
   @Get('sortants')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequirePermissions(Permission.OUTGOING_READ)
   findOutgoing(
     @Query() query: FindOutgoingMailsQueryDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.findOutgoing(query, user.sub);
   }
 
   // The caller's validation inbox.
   @Get('awaiting-my-validation')
-  findAwaitingMyValidation(@CurrentUser() user: JwtPayloadWithRefreshToken) {
+  findAwaitingMyValidation(@CurrentUser() user: AuthUser) {
     return this.mailService.findAwaitingMyValidation(user.sub);
   }
 
   // Declared before @Get(':id') so static segments aren't parsed as UUIDs.
   @Get('entrants/export')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequirePermissions(Permission.INCOMING_READ)
   @Header('Content-Type', 'text/csv; charset=utf-8')
   async exportIncoming(
     @Query() query: FindIncomingMailsQueryDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
     @Res() res: Response,
   ) {
     const csv = await this.mailService.exportIncoming(query, user.sub);
@@ -174,11 +173,11 @@ export class MailController {
 
   // Same filters as GET /courriers/sortants, every page.
   @Get('sortants/export')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequirePermissions(Permission.OUTGOING_READ)
   @Header('Content-Type', 'text/csv; charset=utf-8')
   async exportOutgoing(
     @Query() query: FindOutgoingMailsQueryDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
     @Res() res: Response,
   ) {
     const csv = await this.mailService.exportOutgoing(query, user.sub);
@@ -192,7 +191,7 @@ export class MailController {
   @Get(':id')
   findOne(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.findOneDetailed(id, user.sub);
   }
@@ -200,11 +199,11 @@ export class MailController {
   // The PDF of an authorized sortant (VALIDE, SIGNE, ENVOYE, DECHARGE, or
   // archived from one of them), with its SOR reference.
   @Get(':id/pdf')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequirePermissions(Permission.OUTGOING_READ)
   @Header('Content-Type', 'application/pdf')
   async pdf(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
     @Res() res: Response,
   ) {
     const { pdf, filename } = await this.mailService.outgoingPdf(id, user.sub);
@@ -214,11 +213,11 @@ export class MailController {
 
   // The bordereau de transmission (model S·12) of a sent sortant.
   @Get(':id/bordereau')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequirePermissions(Permission.OUTGOING_READ)
   @Header('Content-Type', 'application/pdf')
   async bordereau(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
     @Res() res: Response,
   ) {
     const { pdf, filename } = await this.mailService.bordereauPdf(id, user.sub);
@@ -227,10 +226,10 @@ export class MailController {
   }
 
   @Get(':id/historique')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequireAnyPermission(Permission.INCOMING_READ, Permission.OUTGOING_READ)
   historique(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
     @Query('skip') skip?: string,
     @Query('take') take?: string,
   ) {
@@ -246,7 +245,7 @@ export class MailController {
   async update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateMailDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     await this.mailService.assertVisible(id, user.sub);
     await this.mailService.assertMayEdit(id, user.sub);
@@ -257,7 +256,7 @@ export class MailController {
   @HttpCode(HttpStatus.NO_CONTENT)
   async remove(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     await this.mailService.assertVisible(id, user.sub);
     await this.mailService.assertMayEdit(id, user.sub);
@@ -265,50 +264,62 @@ export class MailController {
   }
 
   @Post(':id/transmit')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequireAnyPermission(Permission.INCOMING_READ, Permission.OUTGOING_READ)
   transmit(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.transmit(id, user.sub);
   }
 
   @Post(':id/dispatch')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequirePermissions(Permission.INCOMING_READ)
   dispatch(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: DispatchMailDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.dispatch(id, dto, user.sub);
   }
 
   @Post(':id/dispatch/validate')
-  @RequirePermission(PermissionCode.CourrierDispatchValidate)
+  @RequirePermissions(Permission.INCOMING_DISPATCH_VALIDATE)
   validateDispatch(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.validateDispatch(id, user.sub);
   }
 
+  // « Rejeter le dispatching »: EN_ATTENTE_TRANSMISSION -> RECU with its
+  // reason (10 characters at least), told to whoever proposed it.
+  @Post(':id/dispatch/reject')
+  @RequirePermissions(Permission.INCOMING_DISPATCH_VALIDATE)
+  rejectDispatch(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: RejectDispatchDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.mailService.rejectDispatch(id, dto.reason, user.sub);
+  }
+
   @Post(':id/supervisor')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequireAnyPermission(Permission.INCOMING_READ, Permission.OUTGOING_READ)
   assignSupervisor(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: AssignSupervisorDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.assignSupervisor(id, dto, user.sub);
   }
 
   // Sends the courrier to its validator (the dossier's responsible, or the
-  // site's), who then validates it or asks for corrections below.
+  // company's), who then validates it or asks for corrections below.
   @Post(':id/submit-for-validation')
-  @RequirePermission(PermissionCode.CourrierWriteSortant)
+  @RequirePermissions(Permission.OUTGOING_UPDATE)
   submitForValidation(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.submitForValidation(id, user.sub);
   }
@@ -318,7 +329,7 @@ export class MailController {
   @Post(':id/validate')
   validate(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.validate(id, user.sub);
   }
@@ -327,14 +338,14 @@ export class MailController {
   requestCorrections(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: RequestCorrectionsDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.requestCorrections(id, dto.motif, user.sub);
   }
 
   // VALIDE -> SIGNE: the signed scan, its signatory, its date.
   @Post(':id/sign')
-  @RequirePermission(PermissionCode.CourrierSend)
+  @RequirePermissions(Permission.OUTGOING_SEND)
   @ApiConsumes('multipart/form-data')
   @ApiBody({
     schema: {
@@ -356,18 +367,18 @@ export class MailController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SignMailDto,
     @UploadedFile() file: Express.Multer.File | undefined,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.sign(id, dto, file, user.sub);
   }
 
   // SIGNE -> ENVOYE, under a new bordereau BT-AAAA-NNNNNN.
   @Post(':id/send')
-  @RequirePermission(PermissionCode.CourrierSend)
+  @RequirePermissions(Permission.OUTGOING_SEND)
   send(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SendMailDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.send(id, dto, user.sub);
   }
@@ -377,7 +388,7 @@ export class MailController {
   async cancel(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: CancelMailDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     await this.mailService.assertVisible(id, user.sub);
     await this.mailService.assertMayEdit(id, user.sub);
@@ -385,15 +396,15 @@ export class MailController {
   }
 
   // Its open instructions are cancelled with it. Optional { note }. By its
-  // designated responsible, its supervisor, its site's responsible, a
-  // platform administrator, or COURRIER_CLOSE at its site — checked in the
+  // designated responsible, its supervisor, its company's responsible, a
+  // holder of role.assign, or incoming.close in its company — checked in the
   // service.
   @Post(':id/close')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequirePermissions(Permission.INCOMING_READ)
   close(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: CloseMailDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.close(id, dto, user.sub);
   }
@@ -401,21 +412,21 @@ export class MailController {
   // An entrant once CLOTURE; a sortant once DECHARGE or ANNULE. Optional
   // { reason }.
   @Post(':id/archive')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequireAnyPermission(Permission.INCOMING_READ, Permission.OUTGOING_READ)
   archive(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: ArchiveReasonDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.archive(id, dto?.reason, user.sub);
   }
 
   @Post(':id/unarchive')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequireAnyPermission(Permission.INCOMING_READ, Permission.OUTGOING_READ)
   unarchive(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: RestoreNoteDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.unarchive(id, user.sub, dto.note);
   }
@@ -423,7 +434,7 @@ export class MailController {
   // A physical effet expected back is handed back — physical custody is the
   // reception's job, hence the registration permission.
   @Post(':id/return')
-  @RequirePermission(PermissionCode.CourrierRegisterEntrant)
+  @RequirePermissions(Permission.INCOMING_CREATE)
   markReturned(@Param('id', ParseUUIDPipe) id: string) {
     return this.mailService.markReturned(id);
   }
@@ -456,31 +467,31 @@ export class MailController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: DischargeMailDto,
     @UploadedFile() file: Express.Multer.File | undefined,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     await this.mailService.assertVisible(id, user.sub);
     return this.mailService.discharge(id, user.sub, dto, file);
   }
 
-  // Authorization (creator / site responsible / platform admin) is enforced
-  // inside MailService.setOwner — no blanket @RequirePermission here.
+  // Authorization (creator / company responsible / company administrator) is enforced
+  // inside MailService.setOwner — no blanket @RequirePermissions here.
   @Patch(':id/owner')
   setOwner(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SetOwnerDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.mailService.setOwner(id, dto, user.sub);
   }
 
   @Get(':id/access')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequireAnyPermission(Permission.INCOMING_READ, Permission.OUTGOING_READ)
   getAccess(@Param('id', ParseUUIDPipe) id: string) {
     return this.mailService.getAccess(id);
   }
 
   @Put(':id/access')
-  @RequirePermission(PermissionCode.CourrierRead)
+  @RequireAnyPermission(Permission.INCOMING_READ, Permission.OUTGOING_READ)
   setAccess(@Param('id', ParseUUIDPipe) id: string, @Body() dto: SetAccessDto) {
     return this.mailService.setAccess(id, dto);
   }

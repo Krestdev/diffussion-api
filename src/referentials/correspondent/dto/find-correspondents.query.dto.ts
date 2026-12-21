@@ -1,6 +1,6 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { IsEnum, IsOptional, IsString, IsUUID } from 'class-validator';
-import { CorrespondentStatus } from 'generated/prisma/enums';
+import { CorrespondentStatus } from '../../../generated/prisma/enums';
 import { PaginationQueryDto } from '../../../common/dto/pagination.query.dto';
 
 /**
@@ -22,11 +22,11 @@ export class FindCorrespondantsQueryDto extends PaginationQueryDto {
 
   @ApiPropertyOptional({
     description:
-      "Only the correspondents of this site (a platform administrator; anyone else only ever sees their own site's)",
+      "Only the correspondents of this company (one only ever sees their own company's: another gives nothing)",
   })
   @IsOptional()
-  @IsUUID('4')
-  siteId?: string;
+  @IsUUID('all')
+  companyId?: string;
 
   @ApiPropertyOptional({ enum: CorrespondentStatus })
   @IsOptional()

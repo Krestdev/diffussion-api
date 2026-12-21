@@ -13,17 +13,17 @@
 // - `Livrable` did not exist as a model at all (7.4) despite a `deliverable`
 //   module already scaffolded on the API — added, versioned (RG-LIV-007).
 // - `Role` was owned by a single `Assignment` (one bespoke role per
-//   site-assignment). BAD 6.1.1/9.7 and RG-ORG-003 describe roles as reusable,
+//   company-assignment). BAD 6.1.1/9.7 and RG-ORG-003 describe roles as reusable,
 //   named templates a user can hold several of at once — switched to a plain
-//   User<->Role many-to-many (`UserRole`), since scoped to a site (or global).
+//   User<->Role many-to-many (`UserRole`), since scoped to a company (or global).
 // - Several free-text fields were capped at `VarChar(10)`, too short for real
 //   values already in use ("Administration publique", "DOSSIER_TRANSMIT",
 //   "Modification") — widened or left unbounded.
 // - `Category` was missing `retentionMonths` despite RG-ARC-001 ("chaque
 //   catégorie de dossier peut être associée à une durée de conservation").
 // - `Correspondent` was missing address/contact fields listed in 7.5.3.
-// - `Site` had no responsible user despite RG the frontend already models
-//   ("Responsable du site").
+// - `Company` had no responsible user despite RG the frontend already models
+//   ("Responsable de la société").
 // - Instruction dependency (RG-LIV-006) is "one or more", modeled as a
 //   self many-to-many instead of a single `parentId`.
 // - Added `Delegation` (7.6.6) and a small set of admin referentials
@@ -33,7 +33,7 @@
 
 generator client {
   provider = "prisma-client"
-  output   = "../generated/prisma"
+  output   = "../src/generated/prisma"
 }
 
 datasource db {
@@ -43,23 +43,6 @@ datasource db {
 // ---------------------------------------------------------------------------
 // Organisation domain (BAD 6.1.1 / 9)
 // ---------------------------------------------------------------------------
-
-/// Single-use, short-lived password reset grant (only the SHA-256 digest of
-/// the token is stored — the token itself only ever lives in the user's
-/// reset link).
-model PasswordResetToken {
-  id        String    @id @default(uuid())
-  userId    String
-  tokenHash String    @unique
-  expiresAt DateTime
-  usedAt    DateTime?
-  createdAt DateTime  @default(now())
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([userId])
-  @@map("password_reset_token")
-}
 
 enum UserStatus {
   ACTIVE
@@ -74,12 +57,15 @@ enum AccessProfile {
   USER
 }
 
+/// A person, as the CREAPP core knows them (same id): name, email, phone,
+/// job title, status and last sign-in are copied from the core's directory
+/// and never edited here. People sign in at the core: Diffusion keeps no
+/// password. Their company is the core's. Diffusion owns their
+/// roles (UserRole).
 model User {
   id           String  @id @default(uuid())
   name         String
   email        String  @unique
-  password     String
-  refreshToken String?
 
   /// Matricule (9.2.2)
   registrationNumber String? @unique @db.VarChar(30)
@@ -87,33 +73,39 @@ model User {
   function           String?
   phone              String? @db.VarChar(30)
 
+  /// ACTIVE while the core lists the person as active; SUSPENDED otherwise
+  /// (deactivated or not yet active at the core, or no longer listed).
   status          UserStatus    @default(ACTIVE)
   accessProfile   AccessProfile @default(USER)
-  /// Has to choose their own password before doing anything else: only
-  /// POST /auth/change-password, /auth/me and /auth/logout are open until then.
-  mustChangePassword Boolean    @default(false)
-  /// When and by whom the account was last suspended (A·13); cleared when
-  /// it is reactivated.
+  /// When the account was last suspended; cleared when it is reactivated.
+  /// `deactivatedById` is only set by suspensions made in Diffusion before
+  /// it moved onto the core.
   deactivatedAt   DateTime?
   deactivatedById String?
-  isVerified      Boolean       @default(false)
-  isConnected     Boolean       @default(false)
+  /// Last sign-in to the platform (from the core, rounded to the hour).
   lastLogin       DateTime?
+  /// Last time the core's directory listed the person.
+  coreSyncedAt    DateTime?
+  /// Deleted in the core with their history kept (contract C9): SUSPENDED, the copy stays (names
+  /// on decisions, comments, journal, documents, notifications) and is left out of every list and
+  /// picker. Back to null when the core restores the person.
+  deletedAt       DateTime?
+  /// « Notifications du navigateur » (console Mon profil): off removes every push subscription
+  /// of the person and stops Web Push; on lets each browser subscribe once it allows them.
+  browserNotifications Boolean @default(true)
 
-  /// The one site the user belongs to (RG-ORG-001, revised: one site per
+  /// The one company the user belongs to (RG-ORG-001, revised: one company per
   /// user). Null for platform users (super-admins), whose roles are global.
-  siteId String?
+  companyId String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  // Restrict: a site can't be deleted while users still belong to it.
-  site               Site?            @relation("SiteUsers", fields: [siteId], references: [id], onDelete: Restrict)
+  // Restrict: a company can't be deleted while users still belong to it.
+  company               Company?            @relation("CompanyUsers", fields: [companyId], references: [id], onDelete: Restrict)
   deactivatedBy      User?            @relation("UserDeactivatedBy", fields: [deactivatedById], references: [id], onDelete: SetNull)
   deactivatedUsers   User[]           @relation("UserDeactivatedBy")
   archivedRoles      Role[]           @relation("RoleArchivedBy")
-  invitationsSent    Invitation[]     @relation("InvitationInvitedBy")
-  invitationAccepted Invitation?      @relation("InvitationUser")
   supportTickets     SupportTicket[]  @relation("SupportTicketRequester")
   supportMessages    SupportMessage[] @relation("SupportMessageAuthor")
   helpFeedback       HelpFeedback[]
@@ -124,8 +116,10 @@ model User {
   validations             Validation[]
   subscriptions           InstructionSubscription[]
   notificationPreferences NotificationPreference[]
+  pushSubscriptions       PushSubscription[]
+  activityDays            UserActivityDay[]
 
-  managedSites               Site[]               @relation("SiteManager")
+  managedCompanies               Company[]               @relation("CompanyManager")
   responsibleDossiers        Dossier[]            @relation("DossierResponsible")
   responsibleProjects        Project[]            @relation("ProjectResponsible")
   createdDossiers            Dossier[]            @relation("DossierCreatedBy")
@@ -151,64 +145,76 @@ model User {
   contractAccesses           ContractAccess[]
   responsibleContracts       Contract[]           @relation("ContractResponsible")
   documentAccesses           DocumentAccess[]
-  passwordResetTokens        PasswordResetToken[]
   analysisSheets             AnalysisSheet[]      @relation("AnalysisSheetAuthor")
   analysisDecisions          AnalysisSheet[]      @relation("AnalysisSheetDecidedBy")
 
-  @@index([siteId])
+  @@index([companyId])
   @@map("user")
 }
 
-enum SiteStatus {
+enum CompanyStatus {
   ACTIVE
   INACTIVE
 }
 
-/// A geographic/organisational location (9.5). Owns dossiers as their
-/// "site propriétaire" (RG-DOS-003) and has a responsible user.
-model Site {
+/// A company of the CREAPP platform (9.5): the core's company, same id.
+/// Owns dossiers as their "société propriétaire" (RG-DOS-003) and has a
+/// responsible user. Created, named and (de)activated by the directory sync
+/// (src/core/directory-sync.service.ts); the core is the source of truth.
+model Company {
   id            String     @id @default(uuid())
   code          String     @unique @db.VarChar(30)
   name          String     @db.VarChar(100)
   city          String?    @db.VarChar(100)
-  status        SiteStatus @default(ACTIVE)
+  status        CompanyStatus @default(ACTIVE)
   responsibleId String?
+  /// Last time the core's directory listed the company (null: a company made
+  /// before Diffusion moved onto the core, not matched yet).
+  coreSyncedAt  DateTime?
+  /// The permission catalogue version its roles follow (src/auth/permissions.ts
+  /// CATALOG_VERSION): moved once to each newer version at start-up.
+  permissionsVersion String @default("2.0.0") @db.VarChar(20)
+  /// The core's Tenant.timeZone (IANA), copied by the directory sync: the days of « Temps
+  /// passé » (owner 2026-11-30).
+  timeZone      String     @default("Africa/Douala") @db.VarChar(60)
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
 
-  responsible        User?                       @relation("SiteManager", fields: [responsibleId], references: [id])
-  users              User[]                      @relation("SiteUsers")
+  responsible        User?                       @relation("CompanyManager", fields: [responsibleId], references: [id])
+  users              User[]                      @relation("CompanyUsers")
+  activityDays       UserActivityDay[]
   roles              Role[]
   effetTypes         EffetType[]
   canals             Canal[]
   projects           Project[]
   analysisCriteria   AnalysisCriterionTemplate[]
-  analysisSettings   AnalysisSiteSettings?
-  settings           SiteSettings?
+  analysisSettings   AnalysisCompanySettings?
+  settings           CompanySettings?
   correspondents     Correspondent[]
-  userRoles          UserRole[]
   dossiers           Dossier[]
   delegations        Delegation[]
-  invitations        Invitation[]
   correspondentTypes CorrespondentType[]
   dossierTypes       DossierType[]
 
-  @@map("site")
+  @@map("company")
 }
 
-/// Reusable named permission set ("Exécutant", "Administrateur", ...).
-/// Reusable template (RG-ORG-003: cumulative). Held per site or globally — see UserRole.
-/// Global (`siteId` null): made by a platform administrator, usable on
-/// every site. Otherwise a role of that site only, made and managed by the
-/// site's responsible, and held by that site's users only.
+/// Reusable named permission set ("Exécutant", "Administrateur", ...), cumulative
+/// (RG-ORG-003). A role belongs to one company (permissions 2.0.0: no global
+/// roles) and is held by that company's people only. `code`: ADMIN for the
+/// protected system role holding every permission, the default roles' codes
+/// (RECEPTIONIST, DISPATCHER, ADMIN_DISPATCHER), else a generated one.
 model Role {
   id               String    @id @default(uuid())
-  code             String    @unique @db.VarChar(30)
+  code             String    @db.VarChar(30)
   name             String    @db.VarChar(50)
   description      String?
-  siteId           String?
-  /// Archived (A·9): held by nobody any more, never offered, restorable.
-  /// A role is never deleted.
+  companyId        String
+  /// A default role (restorable to its default permissions); ADMIN is never
+  /// edited nor archived.
+  isSystem         Boolean   @default(false)
+  /// Archived (A·9, CDC G5): held by nobody any more, never offered,
+  /// restorable. A role is never deleted.
   archivedAt       DateTime?
   archivedById     String?
   /// How many users held it when it was archived; 0 once restored.
@@ -216,42 +222,33 @@ model Role {
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
-  site            Site?            @relation(fields: [siteId], references: [id], onDelete: Restrict)
+  company         Company          @relation(fields: [companyId], references: [id], onDelete: Restrict)
   archivedBy      User?            @relation("RoleArchivedBy", fields: [archivedById], references: [id], onDelete: SetNull)
-  invitations     Invitation[]
   userRoles       UserRole[]
   rolePermissions RolePermission[]
   delegations     Delegation[]
 
-  /// A name is unique among the global roles and within each site (NULLS
-  /// NOT DISTINCT, see the migration).
-  @@unique([siteId, name])
+  @@unique([companyId, code])
+  @@unique([companyId, name])
   @@map("role")
 }
 
-/// A role held by a user: at the user's own site (`siteId` = User.siteId),
-/// or globally (`siteId` null) for a platform user, who has no site. A
-/// global grant gives the role's permissions everywhere. The unique key
-/// treats null as a value (NULLS NOT DISTINCT, see the migration), so a
-/// global grant can't be duplicated either.
+/// A role held by a user. The role carries its company, which is the user's own.
 model UserRole {
-  id     String  @id @default(uuid())
+  id     String @id @default(uuid())
   userId String
   roleId String
-  siteId String?
 
-  user User  @relation(fields: [userId], references: [id])
-  role Role  @relation(fields: [roleId], references: [id])
-  // Restrict: SetNull (the default for an optional relation) would turn a
-  // site grant into a global one.
-  site Site? @relation(fields: [siteId], references: [id], onDelete: Restrict)
+  user User @relation(fields: [userId], references: [id])
+  role Role @relation(fields: [roleId], references: [id])
 
-  @@unique([userId, roleId, siteId])
-  @@index([siteId, roleId])
+  @@unique([userId, roleId])
+  @@index([roleId])
   @@map("user_role")
 }
 
-/// A single grantable action (e.g. DOSSIER_CLOSE) — see PermissionCode.
+/// A single grantable action (e.g. dossier.close) — the catalogue is
+/// src/auth/permissions.ts; this table mirrors it (kept in step at start-up).
 model Permission {
   id          String   @id @default(uuid())
   code        String   @unique @db.VarChar(50)
@@ -283,10 +280,10 @@ model Delegation {
   id             String   @id @default(uuid())
   delegantId     String
   delegataireId  String
-  /// What is handed over: one role, at one site. The delegataire is treated
-  /// as holding `role` at `site` while the window is open.
+  /// What is handed over: one role, at one company. The delegataire is treated
+  /// as holding `role` at `company` while the window is open.
   roleId         String
-  siteId         String
+  companyId         String
   /// Free-text label kept for the register ("Responsable de dossier"), no
   /// longer what drives the grant.
   responsibility String?  @db.VarChar(100)
@@ -299,9 +296,9 @@ model Delegation {
   delegant    User @relation("DelegationDelegant", fields: [delegantId], references: [id])
   delegataire User @relation("DelegationDelegataire", fields: [delegataireId], references: [id])
   role        Role @relation(fields: [roleId], references: [id])
-  site        Site @relation(fields: [siteId], references: [id])
+  company        Company @relation(fields: [companyId], references: [id])
 
-  @@index([delegataireId, roleId, siteId])
+  @@index([delegataireId, roleId, companyId])
   @@map("delegation")
 }
 
@@ -326,8 +323,8 @@ model Category {
 }
 
 /// Kind of effet: courrier, bordereau de transmission, matière ou spécimen,
-/// document, support numérique, dossier complet... Global (`siteId` null,
-/// made by a platform administrator) or a site's own (made by its
+/// document, support numérique, dossier complet... Global (`companyId` null,
+/// made by a platform administrator) or a company's own (made by its
 /// responsible), like roles.
 model EffetType {
   id            String   @id @default(uuid())
@@ -341,17 +338,17 @@ model EffetType {
   active        Boolean  @default(true)
   /// How its sortants' references are built (see reference-model.ts).
   referenceModel Json?
-  siteId        String?
+  companyId        String?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
-  site               Site?                    @relation(fields: [siteId], references: [id], onDelete: Restrict)
+  company               Company?                    @relation(fields: [companyId], references: [id], onDelete: Restrict)
   courriers          Courrier[]
   referenceSequences EffetReferenceSequence[]
 
-  /// A name is unique among the global types and within each site (NULLS
+  /// A name is unique among the global types and within each company (NULLS
   /// NOT DISTINCT, see the migration).
-  @@unique([siteId, name])
+  @@unique([companyId, name])
   @@map("effet_type")
 }
 
@@ -369,7 +366,7 @@ model CourrierNature {
 }
 
 /// Communication channel referential (6.4), used by Courrier.
-/// Belongs to one site: only that site's effets use it (unique per site).
+/// Belongs to one company: only that company's effets use it (unique per company).
 model Canal {
   id          String   @id @default(uuid())
   name        String   @db.VarChar(100)
@@ -377,35 +374,35 @@ model Canal {
   /// An inactive canal is no longer offered for new effets (kept for the
   /// effets that used it) — deactivated rather than deleted.
   active      Boolean  @default(true)
-  siteId      String
+  companyId      String
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  site      Site       @relation(fields: [siteId], references: [id], onDelete: Restrict)
+  company      Company       @relation(fields: [companyId], references: [id], onDelete: Restrict)
   courriers Courrier[]
 
-  @@unique([siteId, name])
+  @@unique([companyId, name])
   @@map("canal")
 }
 
-/// Belongs to one site, like canals: only that site's correspondents use it.
+/// Belongs to one company, like canals: only that company's correspondents use it.
 model CorrespondentType {
   id          String   @id @default(uuid())
   name        String   @db.VarChar(100)
   description String?
   active      Boolean  @default(true)
-  siteId      String
+  companyId      String
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  site           Site            @relation(fields: [siteId], references: [id], onDelete: Restrict)
+  company           Company            @relation(fields: [companyId], references: [id], onDelete: Restrict)
   correspondents Correspondent[]
 
-  @@unique([siteId, name])
+  @@unique([companyId, name])
   @@map("correspondent_type")
 }
 
-/// The kinds of contract (PA·7) — common to every site, managed by a
+/// The kinds of contract (PA·7) — common to every company, managed by a
 /// platform administrator. A contract's `type` is one of their codes.
 model ContractTypeItem {
   id          String   @id @default(uuid())
@@ -422,20 +419,20 @@ model ContractTypeItem {
   @@map("contract_type")
 }
 
-/// The kinds of dossier (PA·7) of a site.
+/// The kinds of dossier (PA·7) of a company.
 model DossierType {
   id          String   @id @default(uuid())
   name        String   @db.VarChar(100)
   description String?
   active      Boolean  @default(true)
-  siteId      String
+  companyId      String
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  site     Site      @relation(fields: [siteId], references: [id], onDelete: Restrict)
+  company     Company      @relation(fields: [companyId], references: [id], onDelete: Restrict)
   dossiers Dossier[]
 
-  @@unique([siteId, name])
+  @@unique([companyId, name])
   @@map("dossier_type")
 }
 
@@ -457,19 +454,19 @@ model Correspondent {
   phone       String?             @db.VarChar(30)
   mainContact String?             @db.VarChar(150)
   status      CorrespondentStatus @default(ACTIVE)
-  /// Belongs to one site: only that site's effets use it.
-  siteId      String
+  /// Belongs to one company: only that company's effets use it.
+  companyId      String
   createdAt   DateTime            @default(now())
   updatedAt   DateTime            @updatedAt
 
-  site            Site                   @relation(fields: [siteId], references: [id], onDelete: Restrict)
+  company            Company                   @relation(fields: [companyId], references: [id], onDelete: Restrict)
   type            CorrespondentType?     @relation(fields: [typeId], references: [id])
   courriers       Courrier[]
   maitreOuvrageOf Project[]              @relation("ProjectMaitreOuvrage")
   clientOf        Contract[]             @relation("ContractClient")
   contacts        CorrespondentContact[]
 
-  @@index([siteId])
+  @@index([companyId])
   @@map("correspondent")
 }
 
@@ -608,14 +605,14 @@ model Dossier {
   title           String                 @db.VarChar(200)
   description     String?
   categoryId      String?
-  /// Its kind (PA·7): one of its site's dossier types.
+  /// Its kind (PA·7): one of its company's dossier types.
   typeId          String?
   /// Optional grouping of dossiers under a wider project/programme.
   projectId       String?
   /// The contract this dossier is carried out under, if any.
   contractId      String?
-  /// RG-DOS-003: exactly one owning site.
-  siteId          String
+  /// RG-DOS-003: exactly one owning company.
+  companyId          String
   /// RG-DOS-004: always has a responsible at any instant.
   responsibleId   String?
   priority        DossierPriority        @default(NORMAL)
@@ -643,7 +640,7 @@ model Dossier {
   type        DossierType? @relation(fields: [typeId], references: [id], onDelete: Restrict)
   project     Project?     @relation(fields: [projectId], references: [id])
   contract    Contract?    @relation(fields: [contractId], references: [id], onDelete: Restrict)
-  site        Site         @relation(fields: [siteId], references: [id])
+  company        Company         @relation(fields: [companyId], references: [id])
   responsible User?        @relation("DossierResponsible", fields: [responsibleId], references: [id])
   createdBy   User?        @relation("DossierCreatedBy", fields: [createdById], references: [id])
 
@@ -661,11 +658,27 @@ model Dossier {
 
 /// A wider project/programme a dossier can optionally be tagged under —
 /// purely organisational, carries no workflow of its own.
+///
+/// Since 2026-11-23 the CREAPP core owns the projects (as for EXPENZO): Diffusion keeps read-only
+/// copies under the same ids (DirectorySyncService, project-sync.ts). The core's fields (name,
+/// reference, description, status, leader = responsible, dates, budget) are written by the sync
+/// only; Diffusion's own (contentType, mode, maître d'ouvrage, who may open it) stay Diffusion's.
 model Project {
   id              String        @id @default(uuid())
-  name            String        @unique
-  /// "Réf Projet" on an analysis sheet.
+  /// Unique per company at the core (by reference), no longer here: two companies may share one.
+  name            String
+  /// "Réf Projet" on an analysis sheet (the core's reference, e.g. PRJ-2026-014).
   reference       String?       @db.VarChar(50)
+  /// The core's description.
+  description     String?
+  /// The core's budget (optional).
+  budget          Decimal?      @db.Decimal(20, 6)
+  /// Why the core last suspended, resumed or closed it (not sent by the core yet).
+  statusReason    String?
+  /// When the core's directory last wrote it; null: a project made in Diffusion before the core
+  /// owned projects (never deleted by the sync; matched by reference or imported with
+  /// `npm run projects:to-core`).
+  coreSyncedAt    DateTime?
   /// "Mode" (ex. marché public, gré à gré...).
   mode            String?       @db.VarChar(100)
   /// Maître d'ouvrage: the party the project is carried out for (ex. Port
@@ -673,14 +686,16 @@ model Project {
   maitreOuvrageId String?
   /// Who answers for the project.
   responsibleId   String?
-  /// The site it belongs to: managed by that site's responsible (or a
-  /// platform administrator), seen by that site's users only. Its dossiers
-  /// and effets are on that site; its contracts follow it.
-  siteId          String
-  /// What it holds, chosen at its creation: dossiers directly, or contracts
-  /// (with their dossiers under them).
-  contentType     ProjectContentType
-  /// ACTIVE -> CLOSED -> ARCHIVED; closedAt / archivedAt record when.
+  /// The company it belongs to: managed by that company's responsible (or a
+  /// platform administrator), seen by that company's users only. Its dossiers
+  /// and effets are on that company; its contracts follow it.
+  companyId          String
+  /// What it holds: dossiers directly, or contracts (with their dossiers under them). A copy
+  /// new from the core starts with DOSSIERS; Diffusion's settings of the project change it.
+  contentType     ProjectContentType @default(DOSSIERS)
+  /// The core's status: ONGOING -> ACTIVE, SUSPENDED -> SUSPENDED, CLOSED -> CLOSED (an ARCHIVED
+  /// project, from before, stays archived while the core keeps it closed); closedAt /
+  /// archivedAt record when.
   status          ProjectStatus @default(ACTIVE)
   startDate       DateTime?
   endDate         DateTime?
@@ -692,7 +707,7 @@ model Project {
   updatedAt       DateTime      @updatedAt
 
   maitreOuvrage  Correspondent?  @relation("ProjectMaitreOuvrage", fields: [maitreOuvrageId], references: [id])
-  site           Site            @relation(fields: [siteId], references: [id], onDelete: Restrict)
+  company           Company            @relation(fields: [companyId], references: [id], onDelete: Restrict)
   responsible    User?           @relation("ProjectResponsible", fields: [responsibleId], references: [id], onDelete: SetNull)
   dossiers       Dossier[]
   contracts      Contract[]
@@ -703,12 +718,15 @@ model Project {
 
   @@index([status])
   @@index([responsibleId])
-  @@index([siteId])
+  @@index([companyId])
+  @@index([companyId, reference])
   @@map("project")
 }
 
 enum ProjectStatus {
   ACTIVE
+  /// Suspended at the core: still offered, marked « Suspendu » in the pickers.
+  SUSPENDED
   CLOSED
   ARCHIVED
 }
@@ -840,7 +858,7 @@ enum CourrierStatus {
   /// -> TRANSMIS.
   AFFECTE
   /// Submitted, awaiting its validator's decision (the dossier's
-  /// responsible, or the site's) — VALIDE or A_CORRIGER.
+  /// responsible, or the company's) — VALIDE or A_CORRIGER.
   EN_ATTENTE_VALIDATION
   A_CORRIGER
   VALIDE
@@ -905,7 +923,7 @@ model Courrier {
   dischargedStamp    Boolean   @default(false)
 
   /// Person in charge of the courrier ("Affectations"): set at creation or
-  /// later by the creator, the owning site's responsible, or a platform
+  /// later by the creator, the owning company's responsible, or a platform
   /// admin. Also gets access to its documents.
   ownerId String?
 
@@ -925,7 +943,7 @@ model Courrier {
   supervisorDueDate     DateTime?
   supervisorNote        String?
   /// The effet's default deadline (PA·8): an entrant's treatment, a
-  /// sortant's sending — from its site's settings, unless one is given.
+  /// sortant's sending — from its company's settings, unless one is given.
   /// The supervisor's (supervisorDueDate) prevails once set.
   dueDate               DateTime?
   /// A sent sortant's discharge is expected by then (PA·8).
@@ -1028,18 +1046,18 @@ model CourrierSequence {
   @@map("courrier_sequence")
 }
 
-/// Last number given to the sortants of a type, per site and period.
-/// `siteKey` is the site's id, "NONE" without a site.
+/// Last number given to the sortants of a type, per company and period.
+/// `companyKey` is the company's id, "NONE" without a company.
 model EffetReferenceSequence {
   effetTypeId String
-  siteKey     String @db.VarChar(36)
+  companyKey     String @db.VarChar(36)
   /// "ALL", "2026" or "2026-11", from the type's counterReset.
   period      String @db.VarChar(7)
   last        Int    @default(0)
 
   effetType EffetType @relation(fields: [effetTypeId], references: [id], onDelete: Cascade)
 
-  @@id([effetTypeId, siteKey, period])
+  @@id([effetTypeId, companyKey, period])
   @@map("effet_reference_sequence")
 }
 
@@ -1411,6 +1429,12 @@ model Notification {
   instructionId String?
   type       String            @db.VarChar(50)
   message    String?
+  /// What the texts are made of (subject, number, reason, date…): each reader sees the
+  /// notification in their own language (UI notifications.bodies.<TYPE>, as EXPENZO's params).
+  params     Json?
+  /// Where it comes from (reminder:<item>:<period>, digest:<day>…): created once per source,
+  /// so a repeated run of a reminder job sends nothing twice (as EXPENZO's sourceKey).
+  sourceKey  String?           @unique @db.VarChar(200)
   canal      NotificationCanal
   createdAt  DateTime          @default(now())
 
@@ -1449,6 +1473,52 @@ model NotificationPreference {
   @@map("notification_preference")
 }
 
+/// Time spent in Diffusion (owner 2026-11-29, « Temps passé »): one row per person per day of the
+/// company's time zone (Africa/Douala), credited by the tabs' heartbeats (only while a tab is
+/// visible and the person active; several tabs never count more than the wall-clock time). The
+/// core's console reads it (app-admin/activity) and adds the other apps'. Kept for good (one small
+/// row per person per day). Never shown to Whass.
+model UserActivityDay {
+  companyId     String
+  userId        String
+  /// The calendar day in the company's time zone.
+  day           DateTime @db.Date
+  activeSeconds Int      @default(0)
+  /// Separate visits: a heartbeat after more than 30 minutes without one starts a new one.
+  sessions      Int      @default(1)
+  firstSeenAt   DateTime
+  lastSeenAt    DateTime
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, day])
+  @@index([companyId, day])
+  @@map("user_activity_day")
+}
+
+/// A browser receiving the person's notifications as Web Push while no Diffusion tab is open
+/// (« Notifications du navigateur »). One row per browser endpoint; removed on unsubscribe,
+/// sign-out, or when the push service answers 404/410.
+model PushSubscription {
+  id         String    @id @default(uuid())
+  userId     String
+  /// The browser's push service URL (a browser belongs to one person at a time).
+  endpoint   String    @unique
+  p256dh     String
+  auth       String
+  /// The person's language when the browser subscribed (the texts of the pop-ups).
+  language   String    @default("fr") @db.VarChar(5)
+  userAgent  String?
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("push_subscription")
+}
+
 // ---------------------------------------------------------------------------
 // Administration domain — Activity log (BAD RG-AUD-*)
 // ---------------------------------------------------------------------------
@@ -1485,18 +1555,22 @@ model ActivityLog {
   message     String?        @db.Text
   stack       String?        @db.Text
   metadata    Json?
-  /// The site the entry belongs to: its object's site (an effet's, a
+  /// The company the entry belongs to: its object's company (an effet's, a
   /// dossier's, a project's...), else its author's. Null: a platform-wide
   /// object (a global role, a common referential) — platform audit only.
-  siteId      String?
+  companyId      String?
   /// The author's IP address.
   ip          String?        @db.VarChar(64)
+  /// The author's browser (User-Agent), shown as « Appareil » (« Chrome · Windows »).
+  userAgent   String?        @db.VarChar(500)
+  /// « Douala, CM », from the proxy's geolocation headers when it sends them.
+  location    String?        @db.VarChar(120)
 
   parent   ActivityLog?  @relation("ActivityLogTree", fields: [parentLogId], references: [id])
   children ActivityLog[] @relation("ActivityLogTree")
 
   @@index([parentLogId])
-  @@index([siteId, createdAt])
+  @@index([companyId, createdAt])
   @@index([createdAt])
   @@index([entityType, entityId])
   @@index([userId, createdAt])
@@ -1504,13 +1578,40 @@ model ActivityLog {
   @@map("activity_log")
 }
 
-/// A batch of audit journal entries past their site's retention (PA·8),
+/// Every status change of a workflow entity (src/workflow, as EXPENZO's): written by
+/// WorkflowService in the same transaction as the change. Append-only; `entity` is the
+/// table's name (Courrier, Instruction, Livrable, Dossier, AnalysisSheet, Project,
+/// Contract, Correspondent), `event` the table's event (DISPATCH, VALIDATE, …, CREATE).
+model StatusHistory {
+  id         String   @id @default(uuid())
+  /// The entity's company (null: none could be told, e.g. a platform action).
+  companyId  String?
+  entity     String   @db.VarChar(50)
+  entityId   String
+  field      String   @db.VarChar(50)
+  /// Empty for the status a record is created with.
+  fromStatus String?  @db.VarChar(50)
+  toStatus   String   @db.VarChar(50)
+  event      String   @db.VarChar(50)
+  /// Null: a scheduled job or a cascade without a signed-in person.
+  actorId    String?
+  reason     String?  @db.Text
+  createdAt  DateTime @default(now())
+  /// The author's IP address (as ActivityLog.ip).
+  ip         String?  @db.VarChar(64)
+
+  @@index([entity, entityId])
+  @@index([companyId, createdAt])
+  @@map("status_history")
+}
+
+/// A batch of audit journal entries past their company's retention (PA·8),
 /// exported as CSV to the file storage before being deleted — the trace
-/// that stays. No foreign key: it outlives the site it mentions.
+/// that stays. No foreign key: it outlives the company it mentions.
 model AuditArchive {
   id             String   @id @default(uuid())
-  /// The site whose entries these were; null: the platform's own.
-  siteId         String?
+  /// The company whose entries these were; null: the platform's own.
+  companyId         String?
   storageKey     String
   /// The oldest and newest entry of the batch.
   fromDate       DateTime
@@ -1520,7 +1621,7 @@ model AuditArchive {
   retentionYears Int
   createdAt      DateTime @default(now())
 
-  @@index([siteId, createdAt])
+  @@index([companyId, createdAt])
   @@map("audit_archive")
 }
 
@@ -1568,9 +1669,9 @@ model AnalysisSheet {
   /// superseded by a new version, so several sheets can share one courrier —
   /// only one of them is ever live (see assertNoLiveSheet).
   courrierId    String
-  /// Denormalised from the courrier, for listing and site scoping: its
+  /// Denormalised from the courrier, for listing and company scoping: its
   /// dossier, or its contract when it has none — at least one of the two.
-  /// Without a dossier, the fiche belongs to the site of whoever registered
+  /// Without a dossier, the fiche belongs to the company of whoever registered
   /// the courrier.
   dossierId     String?
   contractId    String?
@@ -1701,14 +1802,14 @@ model AnalysisItemCriterion {
 /// Admin-managed default grid ("document de critères d'analyse"): Forme,
 /// Fonctionnalité, Constitution, Conformité aux cahiers des charges,
 /// Exploitabilité, Autres conformités.
-/// A criterion of the catalogue: common to every site (no site, managed by
-/// a platform administrator), or of one site (managed by whoever holds
+/// A criterion of the catalogue: common to every company (no company, managed by
+/// a platform administrator), or of one company (managed by whoever holds
 /// ADMIN_MANAGE_ANALYSIS_CRITERIA there). A fiche offers the common ones plus
-/// its site's.
+/// its company's.
 model AnalysisCriterionTemplate {
   id               String  @id @default(uuid())
   label            String  @db.VarChar(150)
-  siteId           String?
+  companyId           String?
   description      String?
   order            Int     @default(0)
   isActive         Boolean @default(true)
@@ -1718,12 +1819,12 @@ model AnalysisCriterionTemplate {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  site     Site?                   @relation(fields: [siteId], references: [id], onDelete: Restrict)
+  company     Company?                   @relation(fields: [companyId], references: [id], onDelete: Restrict)
   criteria AnalysisItemCriterion[]
 
-  /// A label is unique among the common criteria and within each site (NULLS
+  /// A label is unique among the common criteria and within each company (NULLS
   /// NOT DISTINCT, see the migration).
-  @@unique([siteId, label])
+  @@unique([companyId, label])
   @@map("analysis_criterion_template")
 }
 
@@ -1738,12 +1839,13 @@ model AppSettings {
   values                        Json?
   /// The module's notifications (PA·9): { [type]: { inApp, email } }.
   notifications                 Json?
-  /// The documents' identity (PA·3): accent colour, module colour, logo.
+  /// The documents' identity (PA·3): accent colour, module colour, logo,
+  /// the fiche d'analyse's background.
   accentColor                   String?  @db.VarChar(9)
   useModuleColor                Boolean?
   logoKey                       String?
   logoMime                      String?  @db.VarChar(50)
-  /// A4 background PDF stamped behind every page of a fiche d'analyse.
+  /// The fiche d'analyse's background (PDF, PNG or JPEG), drawn behind every page.
   analysisBackgroundKey         String?
   analysisBackgroundMime        String?  @db.VarChar(50)
   updatedAt                     DateTime @updatedAt
@@ -1751,25 +1853,25 @@ model AppSettings {
   @@map("app_settings")
 }
 
-/// A site's own settings, over the common ones (AppSettings): a key it
+/// A company's own settings, over the common ones (AppSettings): a key it
 /// doesn't set — a null column, a key absent from `values` /
 /// `notifications` — is inherited.
-model SiteSettings {
-  siteId                 String   @id
+model CompanySettings {
+  companyId              String   @id
   values                 Json?
   notifications          Json?
   accentColor            String?  @db.VarChar(9)
   useModuleColor         Boolean?
   logoKey                String?
   logoMime               String?  @db.VarChar(50)
-  /// A4 background PDF stamped behind every page of a fiche d'analyse.
+  /// The fiche d'analyse's background (PDF, PNG or JPEG), drawn behind every page.
   analysisBackgroundKey  String?
   analysisBackgroundMime String?  @db.VarChar(50)
   updatedAt              DateTime @updatedAt
 
-  site Site @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
-  @@map("site_settings")
+  @@map("company_settings")
 }
 
 /// Settings of the fiches d'analyse: a single row (id 1).
@@ -1782,43 +1884,14 @@ model AnalysisSettings {
   @@map("analysis_settings")
 }
 
-/// A site's own settings for its fiches, over the common ones
+/// A company's own settings for its fiches, over the common ones
 /// (AnalysisSettings) — absent: the common ones apply.
-model AnalysisSiteSettings {
-  siteId              String   @id
+model AnalysisCompanySettings {
+  companyId              String   @id
   allowCustomCriteria Boolean
   updatedAt           DateTime @updatedAt
 
-  site Site @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
 
-  @@map("analysis_site_settings")
-}
-
-/// An invitation to join (A·12): the account is created when the invitee
-/// accepts it with their password (POST /auth/invitations/accept). Pending:
-/// neither accepted nor revoked, and not expired.
-model Invitation {
-  id          String    @id @default(uuid())
-  email       String    @db.VarChar(150)
-  name        String
-  siteId      String?
-  /// The role it will hold, at its site (or globally without a site).
-  roleId      String?
-  invitedById String?
-  tokenHash   String    @unique
-  sentAt      DateTime  @default(now())
-  expiresAt   DateTime
-  acceptedAt  DateTime?
-  revokedAt   DateTime?
-  /// The account created on acceptance.
-  userId      String?   @unique
-
-  site      Site? @relation(fields: [siteId], references: [id], onDelete: Restrict)
-  role      Role? @relation(fields: [roleId], references: [id], onDelete: Restrict)
-  invitedBy User? @relation("InvitationInvitedBy", fields: [invitedById], references: [id], onDelete: SetNull)
-  user      User? @relation("InvitationUser", fields: [userId], references: [id], onDelete: SetNull)
-
-  @@index([siteId])
-  @@index([email])
-  @@map("invitation")
+  @@map("analysis_company_settings")
 }

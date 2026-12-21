@@ -7,7 +7,7 @@ import {
   IsUUID,
   MaxLength,
 } from 'class-validator';
-import { CorrespondentStatus } from 'generated/prisma/enums';
+import { CorrespondentStatus } from '../../../generated/prisma/enums';
 
 export class CreateCorrespondentDto {
   @ApiProperty({ example: 'Mairie de Yaoundé' })
@@ -16,10 +16,10 @@ export class CreateCorrespondentDto {
   name: string;
 
   @ApiProperty({
-    description: "The site it belongs to: only that site's effets use it",
+    description: "The company it belongs to: only that company's effets use it",
   })
-  @IsUUID('4')
-  siteId: string;
+  @IsUUID('all')
+  companyId: string;
 
   @ApiPropertyOptional({ description: 'CorrespondentType id' })
   @IsOptional()

@@ -11,12 +11,12 @@ import {
   ProjectStatus,
   Prisma,
   UserStatus,
-} from '../../../generated/prisma/client';
+} from '../../generated/prisma/client';
 import { ActivityService } from '../../activity/activity.service';
 import { AuditLog } from '../../activity/decorators/audit-log.decorator';
-import { PermissionCode } from '../../auth/rbac/rbac.constants';
-import { RbacService } from '../../auth/rbac/rbac.service';
-import { ownSiteFilter } from '../../common/utils/site-referentials';
+import { Permission } from '../../auth/permissions';
+import { AccessService } from '../../auth/access/access.service';
+import { ownCompanyFilter } from '../../common/utils/company-referentials';
 import {
   DEFAULT_TAKE,
   PaginationQueryDto,
@@ -33,6 +33,15 @@ import { endingWithin } from '../project/project.service';
 import { CreateContractDto } from './dto/create-contract.dto';
 import { FindContractsQueryDto } from './dto/find-contracts.query.dto';
 import { UpdateContractDto } from './dto/update-contract.dto';
+import { can } from '../../auth/access/permission-checks';
+import {
+  ActionBlockReason,
+  ActionStates,
+  blocked,
+  needsStatus,
+} from '../../workflow/action-states';
+import { WorkflowService } from '../../workflow/workflow.service';
+import { CONTRACT_STATES, ContractEvent } from './contract.states';
 
 const contractInclude = {
   project: {
@@ -50,8 +59,7 @@ type ContractRow = Prisma.ContractGetPayload<{
 /**
  * Contracts (marchés): optionally part of a project, they contain dossiers
  * (Dossier.contractId). Each may list the users allowed to open it
- * (ContractAccess, see visibleContractWhere); platform administrators see
- * them all.
+ * (ContractAccess, see visibleContractWhere).
  */
 @Injectable()
 export class ContractService {
@@ -59,8 +67,9 @@ export class ContractService {
     private readonly database: DatabaseService,
     // Read by @AuditLog through `this.activity`.
     private readonly activity: ActivityService,
-    private readonly rbac: RbacService,
+    private readonly access: AccessService,
     private readonly notifications: NotificationsService,
+    private readonly workflow: WorkflowService,
   ) {}
 
   // The active contract types (PA·7), in their order — the form's choices.
@@ -105,9 +114,9 @@ export class ContractService {
     await this.assertTypeUsable(dto.type);
     await this.assertProjectOpen(dto.projectId);
     await this.assertManages(
-      await this.siteOfProject(dto.projectId ?? null),
+      await this.companyOfProject(dto.projectId ?? null),
       actingUserId,
-      PermissionCode.ContractCreate,
+      Permission.CONTRACT_CREATE,
     );
     await this.assertLinks(data);
     const dates = toDates(startDate, endDate);
@@ -116,18 +125,28 @@ export class ContractService {
       this.database,
       authorizedUserIds ?? [],
     );
+    const companyId = await this.companyOfProject(dto.projectId ?? null);
     const contract = await createWithUniqueReference('CT', (number) =>
-      this.database.contract.create({
-        data: {
-          ...data,
-          ...dates,
-          signedAt: toDate(signedAt),
-          number,
-          accesses: {
-            create: authorized.map((userId) => ({ userId })),
+      this.database.$transaction(async (tx) => {
+        const created = await tx.contract.create({
+          data: {
+            ...data,
+            ...dates,
+            signedAt: toDate(signedAt),
+            number,
+            accesses: {
+              create: authorized.map((userId) => ({ userId })),
+            },
           },
-        },
-        include: contractInclude,
+          include: contractInclude,
+        });
+        await this.workflow.record(tx, {
+          table: CONTRACT_STATES,
+          entityId: created.id,
+          toStatus: created.status,
+          companyId,
+        });
+        return created;
       }),
     );
     return (await this.withCounts([contract]))[0];
@@ -140,7 +159,7 @@ export class ContractService {
     const now = new Date();
     const where: Prisma.ContractWhereInput = {
       projectId: query.projectId,
-      project: query.siteId ? { siteId: query.siteId } : undefined,
+      project: query.companyId ? { companyId: query.companyId } : undefined,
       status: query.status,
       type: query.type,
       endDate:
@@ -217,7 +236,46 @@ export class ContractService {
 
   async findOneFor(id: string, userId: string) {
     await this.assertVisible(id, userId);
-    return this.findOne(id);
+    const contract = await this.findOne(id);
+    return { ...contract, actions: this.actionsOf(contract) };
+  }
+
+  /**
+   * Every action on the contract the person's permissions allow, disabled with the reason it
+   * is blocked now (owner standard: hidden when the role can never do it).
+   */
+  actionsOf(contract: {
+    status: ContractStatus;
+    _count: { dossiers: number };
+  }) {
+    const { status } = contract;
+    const archiver = can(Permission.CONTRACT_ARCHIVE);
+    return new ActionStates<'edit' | 'archive' | 'unarchive' | 'delete'>()
+      .addIf(
+        can(Permission.CONTRACT_UPDATE),
+        'edit',
+        status === ContractStatus.ARCHIVED &&
+          blocked(ActionBlockReason.WRONG_STATUS, { status }),
+      )
+      .addIf(
+        archiver,
+        'archive',
+        needsStatus(CONTRACT_STATES, status, 'ARCHIVE'),
+      )
+      .addIf(
+        archiver,
+        'unarchive',
+        needsStatus(CONTRACT_STATES, status, 'UNARCHIVE'),
+      )
+      .addIf(
+        archiver,
+        'delete',
+        contract._count.dossiers > 0 &&
+          blocked(ActionBlockReason.PREREQUISITE_MISSING, {
+            missing: 'NO_DOSSIERS',
+            count: String(contract._count.dossiers),
+          }),
+      ).all;
   }
 
   // Moving a contract to another project moves its dossiers with it: they
@@ -230,21 +288,21 @@ export class ContractService {
   })
   async update(id: string, dto: UpdateContractDto, actingUserId: string) {
     const existing = await this.findOne(id);
-    const siteId = await this.siteOfProject(existing.projectId);
+    const companyId = await this.companyOfProject(existing.projectId);
     await this.assertManages(
-      siteId,
+      companyId,
       actingUserId,
-      PermissionCode.ContractUpdate,
+      Permission.CONTRACT_UPDATE,
     );
-    // It stays on its site: moved to another project of the same site only.
+    // It stays on its company: moved to another project of the same company only.
     if (
       dto.projectId !== undefined &&
       dto.projectId !== existing.projectId &&
       existing.projectId &&
-      (await this.siteOfProject(dto.projectId)) !== siteId
+      (await this.companyOfProject(dto.projectId)) !== companyId
     ) {
       throw new BadRequestException(
-        'A contract can only move to another project of its own site',
+        'A contract can only move to another project of its own company',
       );
     }
     if (existing.status === ContractStatus.ARCHIVED) {
@@ -285,21 +343,16 @@ export class ContractService {
   async archive(id: string, actingUserId: string, reason?: string) {
     const contract = await this.findOne(id);
     await this.assertManages(
-      await this.siteOfProject(contract.projectId),
+      await this.companyOfProject(contract.projectId),
       actingUserId,
-      PermissionCode.ContractArchive,
+      Permission.CONTRACT_ARCHIVE,
     );
-    if (contract.status === ContractStatus.ARCHIVED) {
-      throw new BadRequestException('This contract is already archived');
-    }
-    await this.database.contract.update({
-      where: { id },
-      data: {
-        status: ContractStatus.ARCHIVED,
-        archivedAt: new Date(),
-        archiveReason: reason ?? null,
-      },
-    });
+    await this.move(
+      contract,
+      'ARCHIVE',
+      { archivedAt: new Date(), archiveReason: reason ?? null },
+      reason,
+    );
     return this.findOne(id);
   }
 
@@ -313,21 +366,16 @@ export class ContractService {
     void note; // Read by @AuditLog.
     const contract = await this.findOne(id);
     await this.assertManages(
-      await this.siteOfProject(contract.projectId),
+      await this.companyOfProject(contract.projectId),
       actingUserId,
-      PermissionCode.ContractArchive,
+      Permission.CONTRACT_ARCHIVE,
     );
-    if (contract.status !== ContractStatus.ARCHIVED) {
-      throw new BadRequestException('This contract is not archived');
-    }
-    await this.database.contract.update({
-      where: { id },
-      data: {
-        status: ContractStatus.ACTIVE,
-        archivedAt: null,
-        archiveReason: null,
-      },
-    });
+    await this.move(
+      contract,
+      'UNARCHIVE',
+      { archivedAt: null, archiveReason: null },
+      note,
+    );
     return this.findOne(id);
   }
 
@@ -339,9 +387,9 @@ export class ContractService {
   async remove(id: string, actingUserId: string) {
     const contract = await this.findOne(id);
     await this.assertManages(
-      await this.siteOfProject(contract.projectId),
+      await this.companyOfProject(contract.projectId),
       actingUserId,
-      PermissionCode.ContractArchive,
+      Permission.CONTRACT_ARCHIVE,
     );
     if (contract._count.dossiers > 0) {
       throw new ConflictException(
@@ -364,16 +412,19 @@ export class ContractService {
     return this.accessList(id);
   }
 
-  // Replaces the list. A platform administrator or the contract's
-  // responsible may.
+  // Replaces the list. The contract's responsible, or an administrator of its
+  // company (settings.update there), may.
   async setAccess(id: string, userIds: string[], actingUserId: string) {
     const contract = await this.findOne(id);
     if (
       contract.responsibleId !== actingUserId &&
-      !(await this.isAdmin(actingUserId))
+      !(await this.isAdmin(
+        actingUserId,
+        await this.companyOfProject(contract.projectId ?? null),
+      ))
     ) {
       throw new ForbiddenException(
-        "Only the contract's responsible or a platform administrator can change who may open it",
+        "Only the contract's responsible or an administrator can change who may open it",
       );
     }
     const before = (await this.accessList(id)).map((user) => user.id);
@@ -408,13 +459,15 @@ export class ContractService {
         skip: query.skip,
         take: query.take,
       },
-      'ALL',
+      // Seen by them, so of their company: its entries are that company's.
+      [(await this.access.companyOf(userId)) ?? ''].filter(Boolean),
     );
   }
 
   private accessList(contractId: string) {
     return this.database.user.findMany({
-      where: { contractAccesses: { some: { contractId } } },
+      // Not the people deleted in the core (C9).
+      where: { contractAccesses: { some: { contractId } }, deletedAt: null },
       select: { id: true, name: true, email: true },
       orderBy: { name: 'asc' },
     });
@@ -448,19 +501,41 @@ export class ContractService {
     }));
   }
 
-  private isAdmin(userId: string) {
-    return this.rbac.hasGlobalPermission(
-      userId,
-      PermissionCode.AdminManageReferentials,
+  // settings.update in the contract's company (a contract without project: a
+  // super-administrator holding it).
+  // One status change through the workflow engine (StatusHistory), with its fields.
+  private async move(
+    contract: { id: string; status: ContractStatus; projectId: string | null },
+    event: ContractEvent,
+    data: Prisma.ContractUncheckedUpdateInput,
+    reason?: string,
+  ) {
+    const companyId = await this.companyOfProject(contract.projectId);
+    await this.database.$transaction((tx) =>
+      this.workflow.transition(tx, {
+        table: CONTRACT_STATES,
+        delegate: tx.contract,
+        entityId: contract.id,
+        event,
+        from: contract.status,
+        reason,
+        data,
+        companyId,
+      }),
     );
   }
 
-  // Those of its own site's projects (open to them) — all of them for a
-  // platform administrator. A contract without a project is the platform
-  // administrators' only.
+  private async isAdmin(userId: string, companyId: string | null) {
+    return companyId
+      ? this.access.hasAtCompany(userId, Permission.SETTINGS_UPDATE, companyId)
+      : this.access.managesCommon(userId, Permission.SETTINGS_UPDATE);
+  }
+
+  // Those of its own company's projects (open to them). A contract without a
+  // project is listed to nobody (platform administrators saw them before 2.0.0).
   private async visibleTo(userId: string): Promise<Prisma.ContractWhereInput> {
-    const site = await ownSiteFilter(this.rbac, this.database, userId);
-    return site ? { project: site, ...visibleContractWhere(userId) } : {};
+    const company = await ownCompanyFilter(this.access, this.database, userId);
+    return company ? { project: company, ...visibleContractWhere(userId) } : {};
   }
 
   private async assertProjectOpen(projectId?: string | null) {
@@ -479,27 +554,31 @@ export class ContractService {
     }
   }
 
-  private async siteOfProject(projectId: string | null) {
+  private async companyOfProject(projectId: string | null) {
     if (!projectId) return null;
     const project = await this.database.project.findUnique({
       where: { id: projectId },
-      select: { siteId: true },
+      select: { companyId: true },
     });
     if (!project) {
       throw new BadRequestException(`Project ${projectId} not found`);
     }
-    return project.siteId;
+    return project.companyId;
   }
 
-  // A contract is managed by the responsible of its project's site, whoever
-  // holds ADMIN_MANAGE_REFERENTIALS there, or a platform administrator (the
-  // only one for a contract without project).
+  // A contract is managed by whoever holds the permission in its project's
+  // company (a contract without project: a super-administrator holding it).
   private async assertManages(
-    siteId: string | null,
+    companyId: string | null,
     userId: string,
-    permission: PermissionCode,
+    permission: Permission,
   ) {
-    await this.rbac.assertManagesSite(userId, permission, siteId, 'Ce contrat');
+    await this.access.assertManages(
+      userId,
+      permission,
+      companyId,
+      'Ce contrat',
+    );
   }
 
   // A contract the user may not open is reported as not found.

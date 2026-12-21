@@ -2,6 +2,7 @@ import {
   ExceptionFilter,
   Catch,
   ArgumentsHost,
+  BadRequestException,
   HttpException,
   HttpStatus,
   Injectable,
@@ -10,7 +11,7 @@ import { Request, Response } from 'express';
 import { ClsService } from 'nestjs-cls';
 import { AppClsStore } from '../../cls.store';
 import { DbLogger } from '../../logging/db.logger';
-import { Prisma } from '../../../generated/prisma/client';
+import { Prisma } from '../../generated/prisma/client';
 
 // Prisma reports the offending columns differently depending on the engine:
 // `meta.target` (classic) or nested under `meta.driverAdapterError` (driver
@@ -100,6 +101,33 @@ export class AllExceptionsFilter implements ExceptionFilter {
         ? extractMessage(exception)
         : (prismaError?.message ?? 'Internal server error');
 
+    // A machine-readable reason the UI acts on (NO_APP_ACCESS, UNAUTHENTICATED…).
+    const response =
+      exception instanceof HttpException ? exception.getResponse() : null;
+    const given =
+      response && typeof response === 'object' && 'code' in response
+        ? String(response.code)
+        : undefined;
+    // Otherwise the generic reasons the core's console knows (app-admin API): a rejected body,
+    // a name already taken, a record that doesn't exist.
+    const code =
+      given ??
+      (exception instanceof BadRequestException && Array.isArray(message)
+        ? 'VALIDATION_FAILED'
+        : prismaError?.status === Number(HttpStatus.CONFLICT)
+          ? 'UNIQUE_CONSTRAINT'
+          : Number(status) === Number(HttpStatus.NOT_FOUND)
+            ? 'NOT_FOUND'
+            : undefined);
+    const params =
+      response &&
+      typeof response === 'object' &&
+      'params' in response &&
+      response.params &&
+      typeof response.params === 'object'
+        ? (response.params as Record<string, unknown>)
+        : undefined;
+
     const stack = exception instanceof Error ? exception.stack : undefined;
 
     if (status >= 500) {
@@ -122,6 +150,8 @@ export class AllExceptionsFilter implements ExceptionFilter {
     res.status(status).json({
       statusCode: status,
       message,
+      ...(code ? { code } : {}),
+      ...(params ? { params } : {}),
       requestId: this.cls.get('requestId') ?? null,
     });
   }

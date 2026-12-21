@@ -6,7 +6,7 @@ import {
   IsOptional,
   IsUUID,
 } from 'class-validator';
-import { CourrierStatus } from 'generated/prisma/enums';
+import { CourrierStatus } from '../../../generated/prisma/enums';
 import { PaginationQueryDto } from '../../../common/dto/pagination.query.dto';
 import { COURRIER_STATUS_DOC } from './courrier-status.doc';
 
@@ -56,11 +56,11 @@ const GROUPS = Object.keys(OUTGOING_STATUS_GROUPS) as OutgoingStatusGroup[];
 export class FindOutgoingMailsQueryDto extends PaginationQueryDto {
   @ApiPropertyOptional({
     description:
-      "Only this site's effets — within those the caller may already see",
+      "Only this company's effets — within those the caller may already see",
   })
   @IsOptional()
-  @IsUUID('4')
-  siteId?: string;
+  @IsUUID('all')
+  companyId?: string;
 
   @ApiPropertyOptional({
     enum: GROUPS,

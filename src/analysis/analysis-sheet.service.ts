@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { extname } from 'path';
 import {
@@ -13,21 +14,23 @@ import {
   CourrierStatus,
   InstructionStatus,
   LivrableStatus,
+  NotificationCanal,
   Prisma,
   UserInstructionRole,
   UserStatus,
   ValidationDecision,
-} from '../../generated/prisma/client';
+} from '../generated/prisma/client';
 import { ActivityService } from '../activity/activity.service';
 import { AuditLog } from '../activity/decorators/audit-log.decorator';
-import { PermissionCode } from '../auth/rbac/rbac.constants';
-import { RbacService } from '../auth/rbac/rbac.service';
+import { Permission } from '../auth/permissions';
+import { AccessService } from '../auth/access/access.service';
 import { DEFAULT_TAKE } from '../common/dto/pagination.query.dto';
 import {
   assertDossierOpenForActivity,
   refreshDossierProgress,
 } from '../common/utils/dossier-lifecycle';
 import { createWithUniqueReference } from '../common/utils/generate-reference';
+import { assertProjectOfCompany } from '../common/utils/company-referentials';
 import { DatabaseService } from '../database/database.service';
 import { nextLivrablePosition } from '../common/utils/livrable-history';
 import { StorageService } from '../storage/storage.service';
@@ -47,6 +50,13 @@ import {
   UpdateAnalysisItemDto,
   UpdateAnalysisSheetDto,
 } from './dto/analysis.dto';
+import { WorkflowService } from '../workflow/workflow.service';
+import { ANALYSIS_SHEET_STATES } from './analysis-sheet.states';
+import { LIVRABLE_STATES } from '../domain/deliverable/livrable.states';
+import { INSTRUCTION_STATES } from '../instructions/instruction.states';
+import { analysisSheetActions } from './analysis-sheet-actions';
+import { NotificationsService } from '../notifications/notifications.service';
+import { validationChain } from '../instructions/instructions.service';
 
 // A fiche linked to an instruction is editable only while its livrable is
 // still being prepared. Once submitted it is read-only, and a decision
@@ -125,15 +135,15 @@ const sheetInclude = {
 
 type Sheet = Prisma.AnalysisSheetGetPayload<{ include: typeof sheetInclude }>;
 
-// The fiches of the given sites: through their dossier, or — without one —
-// the site of whoever registered their courrier (as for effets).
-export function sheetsAtSites(siteId: {
+// The fiches of the given companies: through their dossier, or — without one —
+// the company of whoever registered their courrier (as for effets).
+export function sheetsAtCompanies(companyId: {
   in: string[];
 }): Prisma.AnalysisSheetWhereInput {
   return {
     OR: [
-      { dossier: { siteId } },
-      { dossierId: null, courrier: { createdBy: { siteId } } },
+      { dossier: { companyId } },
+      { dossierId: null, courrier: { createdBy: { companyId } } },
     ],
   };
 }
@@ -172,12 +182,15 @@ function nextVersionNumber(version: string): string {
 export class AnalysisSheetService {
   constructor(
     private readonly database: DatabaseService,
-    private readonly rbac: RbacService,
+    private readonly access: AccessService,
     // Read by @AuditLog through `this.activity`.
     private readonly activity: ActivityService,
     private readonly storage: StorageService,
     private readonly criteria: CriterionTemplateService,
     private readonly identity: DocumentIdentityService,
+    private readonly workflow: WorkflowService,
+    // Live notifications of submissions and decisions (optional: unit tests leave it out).
+    @Optional() private readonly notifications?: NotificationsService,
   ) {}
 
   /**
@@ -244,11 +257,14 @@ export class AnalysisSheetService {
             label: document.originalName,
           }))
         : []);
-    const templates = await this.defaultTemplates(
-      await this.siteOfEffet(courrier),
-    );
+    const effetCompany = await this.companyOfEffet(courrier);
+    const templates = await this.defaultTemplates(effetCompany);
 
     const { courrierId, projectId, remise, ...fields } = dto;
+    // A project closed at the CREAPP core takes nothing new (a suspended one still does).
+    if (projectId) {
+      await assertProjectOfCompany(this.database, projectId, effetCompany);
+    }
     const rest = withoutKeys(fields, [
       'items',
       'seedItemsFromCourrier',
@@ -267,8 +283,15 @@ export class AnalysisSheetService {
             },
           })
         : null;
+      if (livrable) {
+        await this.workflow.record(tx, {
+          table: LIVRABLE_STATES,
+          entityId: livrable.id,
+          toStatus: livrable.status,
+        });
+      }
 
-      return createWithUniqueReference('FA', (reference) =>
+      const created = await createWithUniqueReference('FA', (reference) =>
         tx.analysisSheet.create({
           data: {
             ...rest,
@@ -301,6 +324,12 @@ export class AnalysisSheetService {
           },
         }),
       );
+      await this.workflow.record(tx, {
+        table: ANALYSIS_SHEET_STATES,
+        entityId: created.id,
+        toStatus: created.status,
+      });
+      return created;
     });
     return this.refresh(sheet.id);
   }
@@ -309,15 +338,16 @@ export class AnalysisSheetService {
     const skip = query.skip ?? 0;
     const take = query.take ?? DEFAULT_TAKE;
     // Everything but the status: the tab counts ignore the tab shown.
-    // Only the sites where the caller may read analyses. Kept in AND: the
-    // site filter is itself an OR, which the search below must not replace.
-    const atSites = await this.rbac.siteFilter(
+    // Only the companies where the caller may read analyses. Kept in AND: the
+    // company filter is itself an OR, which the search below must not replace.
+    const atCompanies = await this.access.companyFilter(
       userId,
-      PermissionCode.AnalysisRead,
-      (siteId): Prisma.AnalysisSheetWhereInput => sheetsAtSites(siteId),
+      Permission.ANALYSIS_READ,
+      (companyId): Prisma.AnalysisSheetWhereInput =>
+        sheetsAtCompanies(companyId),
     );
     const scope: Prisma.AnalysisSheetWhereInput = {
-      AND: [atSites],
+      AND: [atCompanies],
       dossierId: query.dossierId,
       contractId: query.contractId,
       courrierId: query.courrierId,
@@ -381,6 +411,19 @@ export class AnalysisSheetService {
   async findOne(id: string) {
     const sheet = await this.findSheet(id);
     return { ...sheet, versions: await this.versionsOf(sheet) };
+  }
+
+  /** GET /analysis-sheets/:id: the fiche with `actions` for the signed-in person. */
+  async findOneWithActions(id: string, userId: string) {
+    const sheet = await this.findOne(id);
+    const effet = await this.effetOf(sheet.courrierId);
+    return {
+      ...sheet,
+      actions: analysisSheetActions(sheet, {
+        userId,
+        effetStatus: effet.status,
+      }),
+    };
   }
 
   /**
@@ -472,7 +515,7 @@ export class AnalysisSheetService {
     }
 
     const templates = await this.defaultTemplates(
-      await this.siteOfSheet(sheetId),
+      await this.companyOfSheet(sheetId),
     );
     const order =
       dto.order ??
@@ -531,16 +574,16 @@ export class AnalysisSheetService {
         'Each criterion may appear only once on an element',
       );
     }
-    const siteId = await this.siteOfSheet(item.sheetId);
-    const { allowCustomCriteria } = await this.criteria.getSettings(siteId);
+    const companyId = await this.companyOfSheet(item.sheetId);
+    const { allowCustomCriteria } = await this.criteria.getSettings(companyId);
     if (!allowCustomCriteria) {
       const templateIds = dto.criteria.map((c) => c.templateId);
-      // The catalogue of the fiche's site: common criteria and its own.
+      // The catalogue of the fiche's company: common criteria and its own.
       const known = await this.database.analysisCriterionTemplate.count({
         where: {
           id: { in: templateIds.filter((t): t is string => Boolean(t)) },
           isActive: true,
-          ...this.criteria.offeredWhere(siteId),
+          ...this.criteria.offeredWhere(companyId),
         },
       });
       if (templateIds.some((t) => !t) || known !== new Set(templateIds).size) {
@@ -588,20 +631,29 @@ export class AnalysisSheetService {
     }
     this.assertEveryItemJudged(sheet, 'submitting');
 
-    await this.database.$transaction([
-      this.database.livrable.update({
-        where: { id: livrable.id },
-        data: { status: LivrableStatus.SOUMIS },
-      }),
-      this.database.instruction.update({
-        where: { id: livrable.instructionId },
-        data: { status: InstructionStatus.EN_ATTENTE_VALIDATION },
-      }),
-      this.database.analysisSheet.update({
-        where: { id },
-        data: { status: AnalysisSheetStatus.ENREGISTREE },
-      }),
-    ]);
+    await this.database.$transaction(async (tx) => {
+      await this.workflow.transition(tx, {
+        table: LIVRABLE_STATES,
+        delegate: tx.livrable,
+        entityId: livrable.id,
+        event: 'SUBMIT',
+        from: livrable.status,
+      });
+      await this.workflow.transition(tx, {
+        table: INSTRUCTION_STATES,
+        delegate: tx.instruction,
+        entityId: livrable.instructionId,
+        event: 'SUBMIT_ANALYSIS',
+      });
+      await this.workflow.transition(tx, {
+        table: ANALYSIS_SHEET_STATES,
+        delegate: tx.analysisSheet,
+        entityId: id,
+        event: 'SUBMIT',
+        from: sheet.status,
+      });
+    });
+    await this.notifySubmitted(sheet, livrable.instructionId, userId);
     return this.findOne(id);
   }
 
@@ -659,11 +711,17 @@ export class AnalysisSheetService {
           motif: dto.motif,
         },
       });
-      await tx.livrable.update({
-        where: { id: livrable.id },
-        data: {
-          status: accepted ? LivrableStatus.VALIDE : LivrableStatus.REJETE,
-        },
+      await this.workflow.transition(tx, {
+        table: LIVRABLE_STATES,
+        delegate: tx.livrable,
+        entityId: livrable.id,
+        event: accepted ? 'APPROVE' : 'REJECT',
+        from: livrable.status,
+        reason: dto.motif ?? null,
+      });
+      const task = await tx.instruction.findUniqueOrThrow({
+        where: { id: instructionId },
+        select: { status: true },
       });
 
       if (accepted) {
@@ -678,30 +736,50 @@ export class AnalysisSheetService {
             },
           },
         });
-        if (outstanding === 0) {
-          await tx.instruction.update({
-            where: { id: instructionId },
-            data: {
-              status: InstructionStatus.TERMINEE,
-              closedAt: new Date(),
-            },
+        if (outstanding === 0 && task.status !== InstructionStatus.TERMINEE) {
+          await this.workflow.transition(tx, {
+            table: INSTRUCTION_STATES,
+            delegate: tx.instruction,
+            entityId: instructionId,
+            event: 'DECIDE_ANALYSIS',
+            from: task.status,
+            to: InstructionStatus.TERMINEE,
+            data: { closedAt: new Date() },
           });
         }
       } else {
-        await tx.instruction.update({
-          where: { id: instructionId },
-          data: {
-            status: InstructionStatus.A_CORRIGER,
-            // Always leave a reason on the task, even when the avis followed
-            // the grid and needed no motif of its own.
-            refusalReason:
-              dto.motif ??
-              `Fiche ${sheet.reference} rejetée (avis ${dto.overallOpinion})`,
-          },
-        });
+        // Always leave a reason on the task, even when the avis followed
+        // the grid and needed no motif of its own.
+        const refusalReason =
+          dto.motif ??
+          `Fiche ${sheet.reference} rejetée (avis ${dto.overallOpinion})`;
+        if (task.status === InstructionStatus.A_CORRIGER) {
+          await tx.instruction.update({
+            where: { id: instructionId },
+            data: { refusalReason },
+          });
+        } else {
+          await this.workflow.transition(tx, {
+            table: INSTRUCTION_STATES,
+            delegate: tx.instruction,
+            entityId: instructionId,
+            event: 'DECIDE_ANALYSIS',
+            from: task.status,
+            to: InstructionStatus.A_CORRIGER,
+            reason: refusalReason,
+            data: { refusalReason },
+          });
+        }
       }
     });
 
+    await this.notifyDecided(
+      sheet,
+      instructionId,
+      accepted,
+      dto.overallOpinion,
+      decidedById,
+    );
     if (accepted) {
       if (sheet.dossierId) {
         await refreshDossierProgress(this.database, sheet.dossierId);
@@ -762,20 +840,19 @@ export class AnalysisSheetService {
             uploadedById: userId,
           },
         });
-        const { count } = await tx.analysisSheet.updateMany({
-          where: { id, status: { in: EDITABLE_STATUSES } },
+        // Guarded on the status read above (409 CONCURRENT_UPDATE).
+        await this.workflow.transition(tx, {
+          table: ANALYSIS_SHEET_STATES,
+          delegate: tx.analysisSheet,
+          entityId: id,
+          event: 'SIGN',
+          from: sheet.status,
           data: {
-            status: AnalysisSheetStatus.SIGNEE,
             signedAt: new Date(dto.signedAt),
             signatoryName: dto.signatoryName,
             signedDocumentId: document.id,
           },
         });
-        if (count === 0) {
-          throw new ConflictException(
-            'This fiche changed meanwhile — refresh and try again',
-          );
-        }
       });
     } catch (error) {
       await this.storage.delete(key).catch(() => undefined);
@@ -820,20 +897,22 @@ export class AnalysisSheetService {
   })
   async archive(id: string, reason?: string) {
     const sheet = await this.findSheet(id);
-    if (sheet.status === AnalysisSheetStatus.ARCHIVEE) {
-      throw new BadRequestException(
-        `Fiche ${sheet.reference} is already archived`,
-      );
-    }
-    await this.database.analysisSheet.update({
-      where: { id },
-      data: {
-        status: AnalysisSheetStatus.ARCHIVEE,
-        archivedAt: new Date(),
-        archiveReason: reason ?? null,
-        archivedFromStatus: sheet.status,
-      },
-    });
+    // Already archived: 409 INVALID_TRANSITION.
+    await this.database.$transaction((tx) =>
+      this.workflow.transition(tx, {
+        table: ANALYSIS_SHEET_STATES,
+        delegate: tx.analysisSheet,
+        entityId: id,
+        event: 'ARCHIVE',
+        from: sheet.status,
+        reason: reason ?? null,
+        data: {
+          archivedAt: new Date(),
+          archiveReason: reason ?? null,
+          archivedFromStatus: sheet.status,
+        },
+      }),
+    );
     return this.findOne(id);
   }
 
@@ -844,18 +923,22 @@ export class AnalysisSheetService {
   })
   async unarchive(id: string) {
     const sheet = await this.findSheet(id);
-    if (sheet.status !== AnalysisSheetStatus.ARCHIVEE) {
-      throw new BadRequestException(`Fiche ${sheet.reference} is not archived`);
-    }
-    await this.database.analysisSheet.update({
-      where: { id },
-      data: {
-        status: sheet.archivedFromStatus ?? AnalysisSheetStatus.ENREGISTREE,
-        archivedAt: null,
-        archiveReason: null,
-        archivedFromStatus: null,
-      },
-    });
+    // Not archived: 409 INVALID_TRANSITION.
+    await this.database.$transaction((tx) =>
+      this.workflow.transition(tx, {
+        table: ANALYSIS_SHEET_STATES,
+        delegate: tx.analysisSheet,
+        entityId: id,
+        event: 'UNARCHIVE',
+        from: sheet.status,
+        to: sheet.archivedFromStatus ?? AnalysisSheetStatus.ENREGISTREE,
+        data: {
+          archivedAt: null,
+          archiveReason: null,
+          archivedFromStatus: null,
+        },
+      }),
+    );
     return this.findOne(id);
   }
 
@@ -907,39 +990,14 @@ export class AnalysisSheetService {
       allotissement: sheet.allotment ?? null,
       maitreOuvrage: sheet.owner ?? sheet.project?.maitreOuvrage?.name ?? null,
       dateRemise: sheet.remise,
-      header: [
-        ['Projet', sheet.project?.name ?? null],
-        [
-          'Réf. projet',
-          sheet.projectReference ?? sheet.project?.reference ?? null,
-        ],
-        [
-          "Maître d'ouvrage",
-          sheet.owner ?? sheet.project?.maitreOuvrage?.name ?? null,
-        ],
-        ['Mode', sheet.mode],
-        ['Allotissement', sheet.allotment],
-        [
-          'Dossier',
-          sheet.dossier
-            ? `${sheet.dossier.number} — ${sheet.dossier.title}`
-            : null,
-        ],
-        [
-          'Contrat',
-          sheet.contract
-            ? `${sheet.contract.reference ?? sheet.contract.number} — ${sheet.contract.title}`
-            : null,
-        ],
-        ['Réf. BL', sheet.refBL],
-        ['Lieu d’usage', sheet.lieuUsage],
-        [
-          'Remise',
-          sheet.remise ? sheet.remise.toLocaleDateString('fr-FR') : null,
-        ],
-        ['Norme', sheet.norme],
-        ['Docs références', sheet.docsReferences.join(', ') || null],
-      ],
+      dossier: sheet.dossier
+        ? `${sheet.dossier.number} — ${sheet.dossier.title}`
+        : null,
+      contrat: sheet.contract
+        ? `${sheet.contract.reference ?? sheet.contract.number} — ${sheet.contract.title}`
+        : null,
+      norme: sheet.norme,
+      docsReferences: sheet.docsReferences.join(', ') || null,
       items: sheet.items.map((item) => ({
         order: item.order,
         label: item.label,
@@ -965,8 +1023,8 @@ export class AnalysisSheetService {
       },
       signedAt: sheet.signedAt,
       signatoryName: sheet.signatoryName,
-      // The letterhead of the fiche's site (PA·3).
-      identity: await this.identity.forPdf(await this.siteOfSheet(sheet.id)),
+      // The letterhead of the fiche's company (PA·3).
+      identity: await this.identity.forPdf(await this.companyOfSheet(sheet.id)),
     });
     return {
       pdf,
@@ -979,6 +1037,119 @@ export class AnalysisSheetService {
    * instruction, a new livrable version of it too. Same structure —
    * elements and criteria — with the judgements kept or left blank.
    */
+  /**
+   * A submitted fiche: whoever decides on the task's deliverables (its superviseur, else its
+   * creator) is told live. Never fails the submission.
+   */
+  private async notifySubmitted(
+    sheet: {
+      id: string;
+      reference: string;
+      courrierId: string;
+      dossierId: string | null;
+    },
+    instructionId: string,
+    userId: string,
+  ) {
+    if (!this.notifications) return;
+    try {
+      const task = await this.database.instruction.findUnique({
+        where: { id: instructionId },
+        select: {
+          title: true,
+          createdById: true,
+          assignees: { select: { role: true, user: { select: { id: true } } } },
+        },
+      });
+      if (!task) return;
+      const superviseurs = task.assignees
+        .filter((a) => a.role === UserInstructionRole.SUPERVISEUR)
+        .map((a) => a.user.id);
+      const deciders = superviseurs.length
+        ? superviseurs
+        : [validationChain(task).decider];
+      await this.notify(deciders, userId, {
+        type: 'ANALYSIS_SUBMITTED',
+        message: `La fiche d'analyse ${sheet.reference} (tâche « ${task.title} ») attend votre décision.`,
+        params: { reference: sheet.reference },
+        sheet,
+        instructionId,
+      });
+    } catch (error) {
+      console.error('Failed to notify a submitted analysis sheet', error);
+    }
+  }
+
+  /** A decided fiche: its author and the task's executants are told live. */
+  private async notifyDecided(
+    sheet: {
+      id: string;
+      reference: string;
+      authorId: string | null;
+      courrierId: string;
+      dossierId: string | null;
+    },
+    instructionId: string,
+    accepted: boolean,
+    opinion: AnalysisOpinion,
+    decidedById: string,
+  ) {
+    if (!this.notifications) return;
+    try {
+      const executants = await this.database.userInstructions.findMany({
+        where: { instructionId, role: UserInstructionRole.EXECUTANT },
+        select: { userId: true },
+      });
+      await this.notify(
+        [sheet.authorId, ...executants.map((e) => e.userId)],
+        decidedById,
+        {
+          type: accepted ? 'ANALYSIS_ACCEPTED' : 'ANALYSIS_REJECTED',
+          message: accepted
+            ? `La fiche d'analyse ${sheet.reference} est acceptée (avis ${opinion}).`
+            : `La fiche d'analyse ${sheet.reference} est renvoyée (avis ${opinion}) : une nouvelle version est à rédiger.`,
+          params: { reference: sheet.reference, opinion },
+          sheet,
+          instructionId,
+        },
+      );
+    } catch (error) {
+      console.error('Failed to notify a decided analysis sheet', error);
+    }
+  }
+
+  private async notify(
+    userIds: (string | null | undefined)[],
+    actingUserId: string,
+    content: {
+      type: string;
+      message: string;
+      params: Record<string, string>;
+      sheet: { courrierId: string; dossierId: string | null };
+      instructionId: string;
+    },
+  ) {
+    if (!this.notifications) return;
+    const recipientIds = [
+      ...new Set(
+        userIds.filter(
+          (id): id is string => Boolean(id) && id !== actingUserId,
+        ),
+      ),
+    ];
+    if (recipientIds.length === 0) return;
+    await this.notifications.create({
+      recipientIds,
+      type: content.type,
+      message: content.message,
+      params: content.params,
+      canal: NotificationCanal.IN_APP,
+      courrierId: content.sheet.courrierId,
+      dossierId: content.sheet.dossierId ?? undefined,
+      instructionId: content.instructionId,
+    });
+  }
+
   private async effetOf(courrierId: string) {
     return this.database.courrier.findUniqueOrThrow({
       where: { id: courrierId },
@@ -992,6 +1163,14 @@ export class AnalysisSheetService {
   ) {
     const keep = options.keepJudgements;
     return this.database.$transaction(async (tx) => {
+      // The previous livrable is history from now on (owner fix 2026-11-15:
+      // as the deliverable and instruction new-version paths do).
+      if (previous.livrable) {
+        await tx.livrable.updateMany({
+          where: { id: previous.livrable.id, isLatest: true },
+          data: { isLatest: false },
+        });
+      }
       const livrable = previous.livrable
         ? await tx.livrable.create({
             data: {
@@ -1004,8 +1183,16 @@ export class AnalysisSheetService {
             },
           })
         : null;
+      if (livrable) {
+        await this.workflow.record(tx, {
+          table: LIVRABLE_STATES,
+          entityId: livrable.id,
+          toStatus: livrable.status,
+          event: 'NEW_VERSION',
+        });
+      }
 
-      return createWithUniqueReference('FA', (reference) =>
+      const next = await createWithUniqueReference('FA', (reference) =>
         tx.analysisSheet.create({
           data: {
             reference,
@@ -1068,6 +1255,14 @@ export class AnalysisSheetService {
           include: sheetInclude,
         }),
       );
+      await this.workflow.record(tx, {
+        table: ANALYSIS_SHEET_STATES,
+        entityId: next.id,
+        toStatus: next.status,
+        event: 'NEW_VERSION',
+        reason: options.motif,
+      });
+      return next;
     });
   }
 
@@ -1266,48 +1461,53 @@ export class AnalysisSheetService {
 
   /**
    * The grid put on a new element: the active criteria applied by default,
-   * common and of the fiche's site.
+   * common and of the fiche's company.
    */
-  private defaultTemplates(siteId: string | null) {
+  private defaultTemplates(companyId: string | null) {
     return this.database.analysisCriterionTemplate.findMany({
       where: {
         isActive: true,
         appliedByDefault: true,
-        ...this.criteria.offeredWhere(siteId),
+        ...this.criteria.offeredWhere(companyId),
       },
-      orderBy: [{ siteId: { sort: 'asc', nulls: 'first' } }, { order: 'asc' }],
+      orderBy: [
+        { companyId: { sort: 'asc', nulls: 'first' } },
+        { order: 'asc' },
+      ],
     });
   }
 
-  // A fiche's site: its effet's (its dossier's, else its registrant's).
-  private async siteOfSheet(sheetId: string): Promise<string | null> {
+  // A fiche's company: its effet's (its dossier's, else its registrant's).
+  private async companyOfSheet(sheetId: string): Promise<string | null> {
     const sheet = await this.database.analysisSheet.findUnique({
       where: { id: sheetId },
       select: {
-        dossier: { select: { siteId: true } },
-        courrier: { select: { createdBy: { select: { siteId: true } } } },
+        dossier: { select: { companyId: true } },
+        courrier: { select: { createdBy: { select: { companyId: true } } } },
       },
     });
-    return sheet?.dossier?.siteId ?? sheet?.courrier?.createdBy?.siteId ?? null;
+    return (
+      sheet?.dossier?.companyId ?? sheet?.courrier?.createdBy?.companyId ?? null
+    );
   }
 
-  private async siteOfEffet(effet: {
+  private async companyOfEffet(effet: {
     dossierId: string | null;
     createdById: string | null;
   }): Promise<string | null> {
     if (effet.dossierId) {
       const dossier = await this.database.dossier.findUnique({
         where: { id: effet.dossierId },
-        select: { siteId: true },
+        select: { companyId: true },
       });
-      return dossier?.siteId ?? null;
+      return dossier?.companyId ?? null;
     }
     if (!effet.createdById) return null;
     const registrant = await this.database.user.findUnique({
       where: { id: effet.createdById },
-      select: { siteId: true },
+      select: { companyId: true },
     });
-    return registrant?.siteId ?? null;
+    return registrant?.companyId ?? null;
   }
 
   /**

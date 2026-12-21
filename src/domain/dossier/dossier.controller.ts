@@ -12,19 +12,16 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
-import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
-import { PermissionGuard } from '../../auth/rbac/permission.guard';
-import { PermissionCode } from '../../auth/rbac/rbac.constants';
-import { RequirePermission } from '../../auth/rbac/require-permission.decorator';
+import { CoreAuthGuard } from '../../auth/guards/core-auth.guard';
+import { PermissionsGuard } from '../../auth/access/permissions.guard';
+import { Permission } from '../../auth/permissions';
 import {
-  SiteScope,
+  RequirePermissions,
+  SameCompany,
   fromBody,
   fromParam,
-} from '../../auth/rbac/site-scope.decorator';
-import {
-  JwtPayload,
-  JwtPayloadWithRefreshToken,
-} from '../../auth/types/jwt-payload.type';
+} from '../../auth/access/decorators';
+import { AuthUser } from '../../auth/types/auth-user.type';
 import { SetAccessDto } from '../../common/dto/access.dto';
 import { PaginationQueryDto } from '../../common/dto/pagination.query.dto';
 import { ArchiveReasonDto } from '../../common/dto/archive-reason.dto';
@@ -36,66 +33,60 @@ import { UpdateDossierDto } from './dto/update-dossier.dto';
 
 @ApiTags('dossiers')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard, PermissionGuard)
-// Permissions are checked at the site of the targeted resource.
-@SiteScope(fromParam('dossier'))
+@UseGuards(CoreAuthGuard, PermissionsGuard)
+// Permissions are checked at the company of the targeted resource.
+@SameCompany(fromParam('dossier'))
 @Controller('dossiers')
 export class DossierController {
   constructor(private readonly dossierService: DossierService) {}
 
   @Get()
-  @RequirePermission(PermissionCode.DossierRead)
-  findAll(
-    @Query() query: FindDossiersQueryDto,
-    @CurrentUser() user: JwtPayload,
-  ) {
+  @RequirePermissions(Permission.DOSSIER_READ)
+  findAll(@Query() query: FindDossiersQueryDto, @CurrentUser() user: AuthUser) {
     return this.dossierService.findAll(query, user.sub);
   }
 
   @Post()
-  @RequirePermission(PermissionCode.DossierCreate)
-  @SiteScope(fromBody('site', 'siteId'))
-  create(
-    @Body() dto: CreateDossierDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
-  ) {
+  @RequirePermissions(Permission.DOSSIER_CREATE)
+  @SameCompany(fromBody('company', 'companyId'))
+  create(@Body() dto: CreateDossierDto, @CurrentUser() user: AuthUser) {
     return this.dossierService.create(dto, user.sub);
   }
 
   @Get(':id')
-  @RequirePermission(PermissionCode.DossierRead)
+  @RequirePermissions(Permission.DOSSIER_READ)
   findOne(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
-    return this.dossierService.findOne(id, user.sub);
+    return this.dossierService.detail(id, user.sub);
   }
 
   @Patch(':id')
-  @RequirePermission(PermissionCode.DossierUpdate)
-  @SiteScope(fromParam('dossier'), fromBody('site', 'siteId'))
+  @RequirePermissions(Permission.DOSSIER_UPDATE)
+  @SameCompany(fromParam('dossier'), fromBody('company', 'companyId'))
   update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateDossierDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.dossierService.update(id, dto, user.sub);
   }
 
   @Post(':id/close')
-  @RequirePermission(PermissionCode.DossierClose)
+  @RequirePermissions(Permission.DOSSIER_CLOSE)
   close(@Param('id', ParseUUIDPipe) id: string) {
     return this.dossierService.close(id);
   }
 
   @Post(':id/reopen')
-  @RequirePermission(PermissionCode.DossierReopen)
+  @RequirePermissions(Permission.DOSSIER_REOPEN)
   reopen(@Param('id', ParseUUIDPipe) id: string) {
     return this.dossierService.reopen(id);
   }
 
   @Post(':id/archive')
-  @RequirePermission(PermissionCode.DossierArchive)
+  @RequirePermissions(Permission.DOSSIER_ARCHIVE)
   archive(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: ArchiveReasonDto,
@@ -104,7 +95,7 @@ export class DossierController {
   }
 
   @Post(':id/unarchive')
-  @RequirePermission(PermissionCode.DossierArchive)
+  @RequirePermissions(Permission.DOSSIER_ARCHIVE)
   unarchive(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: RestoreNoteDto,
@@ -113,68 +104,68 @@ export class DossierController {
   }
 
   @Get(':id/courriers')
-  @RequirePermission(PermissionCode.DossierRead)
+  @RequirePermissions(Permission.DOSSIER_READ)
   getCourriers(
     @Param('id', ParseUUIDPipe) id: string,
     @Query() query: PaginationQueryDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.dossierService.getCourriers(id, query, user.sub);
   }
 
   @Get(':id/instructions')
-  @RequirePermission(PermissionCode.DossierRead)
+  @RequirePermissions(Permission.DOSSIER_READ)
   getInstructions(
     @Param('id', ParseUUIDPipe) id: string,
     @Query() query: PaginationQueryDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.dossierService.getInstructions(id, query, user.sub);
   }
 
   @Get(':id/livrables')
-  @RequirePermission(PermissionCode.DossierRead)
+  @RequirePermissions(Permission.DOSSIER_READ)
   getLivrables(
     @Param('id', ParseUUIDPipe) id: string,
     @Query() query: PaginationQueryDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.dossierService.getLivrables(id, query, user.sub);
   }
 
   @Get(':id/historique')
-  @RequirePermission(PermissionCode.AuditRead)
+  @RequirePermissions(Permission.AUDIT_READ)
   getHistorique(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.dossierService.getHistorique(id, user.sub);
   }
 
   @Get(':id/progression')
-  @RequirePermission(PermissionCode.DossierRead)
+  @RequirePermissions(Permission.DOSSIER_READ)
   getProgression(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.dossierService.getProgression(id, user.sub);
   }
 
   @Get(':id/access')
-  @RequirePermission(PermissionCode.DossierRead)
+  @RequirePermissions(Permission.DOSSIER_READ)
   getAccess(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.dossierService.getAccess(id, user.sub);
   }
 
   @Put(':id/access')
-  @RequirePermission(PermissionCode.DossierUpdate)
+  @RequirePermissions(Permission.DOSSIER_UPDATE)
   setAccess(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SetAccessDto,
-    @CurrentUser() user: JwtPayload,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.dossierService.setAccess(id, dto, user.sub);
   }

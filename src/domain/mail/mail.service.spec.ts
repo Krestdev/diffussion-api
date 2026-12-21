@@ -8,17 +8,21 @@ import {
 import { MailService, formatCourrier } from './mail.service';
 import { DatabaseService } from '../../database/database.service';
 import { NotificationsService } from '../../notifications/notifications.service';
-import { RbacService } from '../../auth/rbac/rbac.service';
+import { AccessService } from '../../auth/access/access.service';
 import {
   CourrierDirection,
   CourrierStatus,
   ValidationDecision,
-} from '../../../generated/prisma/client';
+} from '../../generated/prisma/client';
 import { StorageService } from '../../storage/storage.service';
 import { ActivityService } from '../../activity/activity.service';
 import { SettingsService } from '../../administration/settings/settings.service';
+import { ClsServiceManager } from 'nestjs-cls';
+import { ALL_PERMISSIONS } from '../../auth/permissions';
+import { WorkflowService } from '../../workflow/workflow.service';
+import type { ActionState } from '../../workflow/action-states';
 
-// Global types, plus a type of site s-2.
+// Global types, plus a type of company s-2.
 const EFFET_TYPES: Record<string, Record<string, unknown>> = {
   't-courrier': {
     id: 't-courrier',
@@ -26,7 +30,7 @@ const EFFET_TYPES: Record<string, Record<string, unknown>> = {
     isPhysical: false,
     canListEffets: false,
     active: true,
-    siteId: null,
+    companyId: null,
   },
   't-bordereau': {
     id: 't-bordereau',
@@ -34,7 +38,7 @@ const EFFET_TYPES: Record<string, Record<string, unknown>> = {
     isPhysical: false,
     canListEffets: true,
     active: true,
-    siteId: null,
+    companyId: null,
   },
   't-specimen': {
     id: 't-specimen',
@@ -42,7 +46,7 @@ const EFFET_TYPES: Record<string, Record<string, unknown>> = {
     isPhysical: true,
     canListEffets: false,
     active: true,
-    siteId: null,
+    companyId: null,
   },
   't-old': {
     id: 't-old',
@@ -50,15 +54,15 @@ const EFFET_TYPES: Record<string, Record<string, unknown>> = {
     isPhysical: false,
     canListEffets: false,
     active: false,
-    siteId: null,
+    companyId: null,
   },
-  't-site2': {
-    id: 't-site2',
+  't-company2': {
+    id: 't-company2',
     name: 'Échantillon Akwa',
     isPhysical: true,
     canListEffets: false,
     active: true,
-    siteId: 's-2',
+    companyId: 's-2',
   },
 };
 
@@ -71,19 +75,21 @@ describe('MailService', () => {
     contract: Record<string, jest.Mock>;
     instruction: Record<string, jest.Mock>;
     document: Record<string, jest.Mock>;
-    site: Record<string, jest.Mock>;
+    company: Record<string, jest.Mock>;
     user: Record<string, jest.Mock>;
     validation: Record<string, jest.Mock>;
+    statusHistory: Record<string, jest.Mock>;
     effetType: Record<string, jest.Mock>;
     canal: Record<string, jest.Mock>;
     $transaction: jest.Mock;
     $queryRaw: jest.Mock;
   };
   let notifications: { create: jest.Mock };
-  let rbac: Record<string, jest.Mock>;
+  let access: Record<string, jest.Mock>;
   let storage: { upload: jest.Mock; delete: jest.Mock };
+  let held: readonly string[];
 
-  // The site's settings (PA·8), as SettingsService.get gives them.
+  // The company's settings (PA·8), as SettingsService.get gives them.
   let settings: Record<string, unknown> & {
     defaultTreatmentDays: number;
     outgoingReplyDays: number;
@@ -106,25 +112,39 @@ describe('MailService', () => {
         count: jest.fn(),
         update: jest.fn(),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-        findUniqueOrThrow: jest.fn(),
+        // Read back after a status change: the courrier as findUnique gives
+        // it, with what the workflow engine's last updateMany wrote.
+        findUniqueOrThrow: jest.fn(async (args: unknown) => {
+          const current = (await database.courrier.findUnique(args)) as
+            Record<string, unknown> | undefined;
+          const last = database.courrier.updateMany.mock.calls.at(-1) as
+            [{ data: Record<string, unknown> }] | undefined;
+          return { ...current, ...last?.[0].data };
+        }),
         delete: jest.fn(),
         groupBy: jest.fn().mockResolvedValue([]),
       },
-      dossier: { findUnique: jest.fn(), updateMany: jest.fn() },
+      dossier: {
+        findUnique: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
       project: { findUnique: jest.fn() },
       contract: { findUnique: jest.fn() },
       instruction: {
         count: jest.fn().mockResolvedValue(0),
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        findMany: jest.fn().mockResolvedValue([]),
       },
       canal: { findUnique: jest.fn() },
-      document: { create: jest.fn() },
-      site: { findUnique: jest.fn() },
+      document: { create: jest.fn(), createMany: jest.fn() },
+      company: { findUnique: jest.fn() },
       user: {
         findUnique: jest.fn(),
         findMany: jest.fn().mockResolvedValue([]),
       },
       validation: { create: jest.fn() },
+      // The workflow engine's journal (StatusHistory).
+      statusHistory: { create: jest.fn().mockResolvedValue({}) },
       // The global "Courrier" type unless a test says otherwise.
       effetType: {
         findFirst: jest.fn().mockResolvedValue({ id: 't-courrier' }),
@@ -143,13 +163,12 @@ describe('MailService', () => {
       ),
     };
     notifications = { create: jest.fn().mockResolvedValue({}) };
-    rbac = {
-      hasPermission: jest.fn().mockResolvedValue(false),
-      hasGlobalPermission: jest.fn().mockResolvedValue(false),
-      hasPermissionAtSite: jest.fn().mockResolvedValue(false),
-      sitesWithPermission: jest.fn().mockResolvedValue([]),
-      // Global grant by default: no site restriction.
-      siteFilter: jest.fn().mockResolvedValue({}),
+    access = {
+      has: jest.fn().mockResolvedValue(false),
+      hasAtCompany: jest.fn().mockResolvedValue(false),
+      worksAtCompany: jest.fn().mockResolvedValue(true),
+      // No company restriction by default (the filter is tested on its own).
+      companyFilter: jest.fn().mockResolvedValue({}),
     };
     storage = {
       upload: jest.fn().mockResolvedValue({ key: 'test-key' }),
@@ -159,9 +178,10 @@ describe('MailService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         MailService,
+        WorkflowService,
         { provide: DatabaseService, useValue: database },
         { provide: NotificationsService, useValue: notifications },
-        { provide: RbacService, useValue: rbac },
+        { provide: AccessService, useValue: access },
         { provide: StorageService, useValue: storage },
         {
           provide: ActivityService,
@@ -175,7 +195,19 @@ describe('MailService', () => {
     }).compile();
 
     service = module.get<MailService>(MailService);
+
+    // The signed-in person's codes, as CoreAuthGuard puts them in the request
+    // context (the workflow engine and `can` read them there): every code
+    // unless a test says otherwise.
+    held = ALL_PERMISSIONS;
+    jest.spyOn(ClsServiceManager, 'getClsService').mockReturnValue({
+      isActive: () => true,
+      get: (key: string) =>
+        key === 'permissions' ? held : key === 'companyId' ? 's-1' : undefined,
+    } as never);
   });
+
+  afterEach(() => jest.restoreAllMocks());
 
   it('is defined', () => {
     expect(service).toBeDefined();
@@ -275,24 +307,26 @@ describe('MailService', () => {
       });
     });
 
-    it('only lists courriers on the sites where the user may read them', async () => {
-      rbac.siteFilter.mockImplementation((_u, _code, toWhere) =>
+    it('only lists courriers on the companies where the user may read them', async () => {
+      access.companyFilter.mockImplementation((_u, _code, toWhere) =>
         Promise.resolve(toWhere({ in: ['s-A'] })),
       );
 
       await service.findIncoming({}, 'u-1');
 
       const { where } = database.courrier.findMany.mock.calls[0][0];
-      expect(where.OR[0].dossier.AND[1]).toEqual({ siteId: { in: ['s-A'] } });
-      // Own drafts without a dossier are not tied to a site.
+      expect(where.OR[0].dossier.AND[1]).toEqual({
+        companyId: { in: ['s-A'] },
+      });
+      // Own drafts without a dossier are not tied to a company.
       expect(where.OR[1]).toEqual({ dossierId: null, createdById: 'u-1' });
       // Whoever it is entrusted to sees it, wherever it sits.
       expect(where.OR).toContainEqual({ ownerId: 'u-1' });
       expect(where.OR).toContainEqual({ supervisorId: 'u-1' });
-      // Entrants still waiting for their dossier: on the registrant's site.
+      // Entrants still waiting for their dossier: on the registrant's company.
       expect(where.OR).toContainEqual({
         dossierId: null,
-        createdBy: { siteId: { in: ['s-A'] } },
+        createdBy: { companyId: { in: ['s-A'] } },
       });
     });
 
@@ -307,27 +341,27 @@ describe('MailService', () => {
 
       beforeEach(() => {
         database.courrier.findUnique.mockResolvedValue(entrant);
-        database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
+        database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
       });
 
       it('is refused to someone who only sees it', async () => {
-        rbac.hasPermissionAtSite = jest.fn().mockResolvedValue(false);
+        access.hasAtCompany = jest.fn().mockResolvedValue(false);
 
         await expect(service.assertMayEdit('c-1', 'u-1')).rejects.toThrow(
-          /COURRIER_UPDATE/,
+          /incoming\.update/,
         );
       });
 
       it('is open to whoever has it in charge', async () => {
-        rbac.hasPermissionAtSite = jest.fn().mockResolvedValue(false);
+        access.hasAtCompany = jest.fn().mockResolvedValue(false);
 
         await expect(
           service.assertMayEdit('c-1', 'owner'),
         ).resolves.toBeUndefined();
       });
 
-      it('is open to the holder of the permission at its site', async () => {
-        rbac.hasPermissionAtSite = jest.fn().mockResolvedValue(true);
+      it('is open to the holder of the permission at its company', async () => {
+        access.hasAtCompany = jest.fn().mockResolvedValue(true);
 
         await expect(
           service.assertMayEdit('c-1', 'u-1'),
@@ -335,28 +369,28 @@ describe('MailService', () => {
       });
     });
 
-    it("gives nothing for a site the user doesn't work on, even an effet entrusted to them", async () => {
-      rbac.worksAtSite = jest.fn().mockResolvedValue(false);
+    it("gives nothing for a company the user doesn't work on, even an effet entrusted to them", async () => {
+      access.worksAtCompany = jest.fn().mockResolvedValue(false);
 
-      await service.findIncoming({ siteId: 's-B' }, 'u-1');
+      await service.findIncoming({ companyId: 's-B' }, 'u-1');
 
       const { where } = database.courrier.findMany.mock.calls[0][0];
       expect(where.OR[0].AND[1]).toEqual({
         OR: [
-          { dossier: { siteId: { in: [] } } },
-          { dossierId: null, createdBy: { siteId: { in: [] } } },
+          { dossier: { companyId: { in: [] } } },
+          { dossierId: null, createdBy: { companyId: { in: [] } } },
         ],
       });
     });
 
-    it('keeps the requested site when the user may read effets there', async () => {
-      rbac.worksAtSite = jest.fn().mockResolvedValue(true);
+    it('keeps the requested company when the user may read effets there', async () => {
+      access.worksAtCompany = jest.fn().mockResolvedValue(true);
 
-      await service.findIncoming({ siteId: 's-A' }, 'u-1');
+      await service.findIncoming({ companyId: 's-A' }, 'u-1');
 
       const { where } = database.courrier.findMany.mock.calls[0][0];
       expect(where.OR[0].AND[1].OR[0]).toEqual({
-        dossier: { siteId: 's-A' },
+        dossier: { companyId: 's-A' },
       });
     });
 
@@ -405,9 +439,9 @@ describe('MailService', () => {
           _count: { _all: n },
         })),
       );
-      // Its approver: its registrant's site's responsible.
+      // Its approver: its registrant's company's responsible.
       database.user.findUnique.mockResolvedValue({
-        site: { responsibleId: 'u-chef' },
+        company: { responsibleId: 'u-chef' },
       });
       database.user.findMany.mockResolvedValue([
         { id: 'u-chef', name: 'Chef' },
@@ -506,10 +540,10 @@ describe('MailService', () => {
       database.courrier.create.mockImplementation(({ data }) =>
         Promise.resolve({ id: 'c-1', ...data }),
       );
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
     });
 
-    it("gives an entrant its site's treatment delay from its reception", async () => {
+    it("gives an entrant its company's treatment delay from its reception", async () => {
       settings.defaultTreatmentDays = 10;
       settings.businessDaysOnly = true;
 
@@ -558,7 +592,7 @@ describe('MailService', () => {
       );
     });
 
-    it("gives a sortant draft its site's reply delay", async () => {
+    it("gives a sortant draft its company's reply delay", async () => {
       settings.outgoingReplyDays = 15;
       settings.businessDaysOnly = false;
       database.courrier.create.mockResolvedValue({ id: 'c-1' });
@@ -588,8 +622,8 @@ describe('MailService', () => {
       );
     });
 
-    it('registers an entrant without its dossier, on the registrant’s site', async () => {
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
+    it('registers an entrant without its dossier, on the registrant’s company', async () => {
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
 
       const result = await service.create(ENTRANT, 'u-agent');
 
@@ -604,7 +638,7 @@ describe('MailService', () => {
     });
 
     it('is received the day it is registered when no date is given', async () => {
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
 
       await service.create(ENTRANT, 'u-agent');
 
@@ -614,16 +648,16 @@ describe('MailService', () => {
     });
 
     it("takes its dossier's project and contract", async () => {
-      // Open, on an active site, in project p-1 under contract ct-1.
+      // Open, on an active company, in project p-1 under contract ct-1.
       database.dossier.findUnique.mockResolvedValue({
         number: 'D-1',
         status: 'IN_PROGRESS',
-        siteId: 's-1',
+        companyId: 's-1',
         projectId: 'p-1',
         contractId: 'ct-1',
       });
-      database.site.findUnique.mockResolvedValue({
-        name: 'Site',
+      database.company.findUnique.mockResolvedValue({
+        name: 'Company',
         status: 'ACTIVE',
       });
 
@@ -636,13 +670,75 @@ describe('MailService', () => {
       });
     });
 
-    it('needs a dossier when the registrant belongs to no site', async () => {
-      database.user.findUnique.mockResolvedValue({ siteId: null });
+    it('needs a dossier when the registrant belongs to no company', async () => {
+      database.user.findUnique.mockResolvedValue({ companyId: null });
 
       await expect(
         service.create(ENTRANT, 'super-admin'),
       ).rejects.toBeInstanceOf(BadRequestException);
       expect(database.courrier.create).not.toHaveBeenCalled();
+    });
+
+    describe('with its documents', () => {
+      const scan = {
+        originalname: 'courrier.pdf',
+        mimetype: 'application/pdf',
+        size: 12,
+        buffer: Buffer.from('%PDF-1.4'),
+      } as Express.Multer.File;
+
+      beforeEach(() => {
+        database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
+        jest
+          .spyOn(service, 'findOne')
+          .mockResolvedValue({ id: 'c-1' } as never);
+      });
+
+      it('stores the files first, under the courrier, then writes the courrier and its documents together', async () => {
+        await service.create(
+          { ...ENTRANT, documents: [{ name: 'Lettre' }] },
+          'u-agent',
+          [scan],
+        );
+
+        const id = database.courrier.create.mock.calls[0][0].data.id as string;
+        expect(storage.upload).toHaveBeenCalledWith(
+          scan.buffer,
+          expect.objectContaining({ prefix: `courriers/${id}` }),
+        );
+        expect(storage.upload.mock.invocationCallOrder[0]).toBeLessThan(
+          database.courrier.create.mock.invocationCallOrder[0],
+        );
+        expect(database.document.createMany).toHaveBeenCalledWith({
+          data: [
+            expect.objectContaining({
+              courrierId: id,
+              name: 'Lettre',
+              storageKey: 'test-key',
+              uploadedById: 'u-agent',
+            }),
+          ],
+        });
+      });
+
+      it('writes nothing when a file cannot be stored', async () => {
+        storage.upload.mockRejectedValueOnce(new Error('storage down'));
+
+        await expect(
+          service.create(ENTRANT, 'u-agent', [scan]),
+        ).rejects.toThrow('storage down');
+        expect(database.courrier.create).not.toHaveBeenCalled();
+      });
+
+      it('removes the stored files when the courrier cannot be written', async () => {
+        database.courrier.create.mockRejectedValue(new Error('db down'));
+
+        await expect(
+          service.create(ENTRANT, 'u-agent', [scan]),
+        ).rejects.toThrow('db down');
+        expect(storage.delete).toHaveBeenCalledWith('test-key');
+        expect(database.document.createMany).not.toHaveBeenCalled();
+      });
     });
   });
 
@@ -665,11 +761,11 @@ describe('MailService', () => {
       database.dossier.findUnique.mockResolvedValue({
         number: 'D-1',
         status: 'OPEN',
-        siteId: 's-1',
+        companyId: 's-1',
         responsibleId: 'u-chef',
-        site: { responsibleId: 'u-site' },
+        company: { responsibleId: 'u-company' },
       });
-      database.site.findUnique.mockResolvedValue({
+      database.company.findUnique.mockResolvedValue({
         name: 'Cristal',
         status: 'ACTIVE',
       });
@@ -691,7 +787,7 @@ describe('MailService', () => {
 
       await service.transmit('c-1', 'u-agent');
 
-      expect(database.courrier.update).toHaveBeenCalledWith(
+      expect(database.courrier.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
           data: {
             status: CourrierStatus.TRANSMIS,
@@ -709,17 +805,17 @@ describe('MailService', () => {
       );
     });
 
-    it("tells the site's responsible when the dossier has none", async () => {
+    it("tells the company's responsible when the dossier has none", async () => {
       database.courrier.findUnique.mockResolvedValue(entrant());
       database.dossier.findUnique.mockResolvedValue({
         responsibleId: null,
-        site: { responsibleId: 'u-site' },
+        company: { responsibleId: 'u-company' },
       });
 
       await service.transmit('c-1', 'u-agent');
 
       expect(notifications.create).toHaveBeenCalledWith(
-        expect.objectContaining({ recipientIds: ['u-site'] }),
+        expect.objectContaining({ recipientIds: ['u-company'] }),
       );
     });
 
@@ -759,7 +855,7 @@ describe('MailService', () => {
       );
 
       await expect(service.transmit('c-1', 'u-1')).rejects.toBeInstanceOf(
-        BadRequestException,
+        ConflictException,
       );
     });
 
@@ -787,7 +883,7 @@ describe('MailService', () => {
         expect(
           database.courrier.create.mock.calls[0][0].data,
         ).not.toHaveProperty('transmit');
-        expect(database.courrier.update).toHaveBeenCalledWith(
+        expect(database.courrier.updateMany).toHaveBeenCalledWith(
           expect.objectContaining({
             data: expect.objectContaining({
               status: CourrierStatus.TRANSMIS,
@@ -814,7 +910,7 @@ describe('MailService', () => {
       });
 
       it('just registers when transmit is false', async () => {
-        database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
+        database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
 
         await service.create(
           {
@@ -847,10 +943,14 @@ describe('MailService', () => {
         );
         expect(calls[0]).toMatchObject({ dossierId: 'd-1' });
         expect(calls[0]).not.toHaveProperty('transmit');
-        expect(calls).toContainEqual({
-          status: CourrierStatus.TRANSMIS,
-          transmittedAt: expect.any(Date) as Date,
-          transmittedById: 'u-dispatch',
+        // Then the transmission, through the workflow engine.
+        expect(database.courrier.updateMany).toHaveBeenCalledWith({
+          where: { id: 'c-1', status: CourrierStatus.RECU },
+          data: {
+            status: CourrierStatus.TRANSMIS,
+            transmittedAt: expect.any(Date) as Date,
+            transmittedById: 'u-dispatch',
+          },
         });
       });
 
@@ -868,7 +968,7 @@ describe('MailService', () => {
   });
 
   describe('effet types', () => {
-    // An entrant registered on site s-1, without its dossier.
+    // An entrant registered on company s-1, without its dossier.
     const ENTRANT = {
       direction: CourrierDirection.ENTRANT,
       subject: 'Échantillons du chantier',
@@ -877,7 +977,7 @@ describe('MailService', () => {
       database.courrier.create.mock.calls[0][0].data as Record<string, unknown>;
 
     beforeEach(() => {
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
       database.courrier.create.mockImplementation(({ data }) =>
         Promise.resolve({ id: 'c-new', ...data }),
       );
@@ -923,10 +1023,10 @@ describe('MailService', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
     });
 
-    it("refuses another site's type", async () => {
+    it("refuses another company's type", async () => {
       await expect(
-        service.create({ ...ENTRANT, typeId: 't-site2' }, 'u-agent'),
-      ).rejects.toThrow(/belongs to another site/);
+        service.create({ ...ENTRANT, typeId: 't-company2' }, 'u-agent'),
+      ).rejects.toThrow(/belongs to another company/);
     });
 
     describe('bordereau', () => {
@@ -1013,7 +1113,7 @@ describe('MailService', () => {
         direction: CourrierDirection.SORTANT,
         reference: null,
         type: null,
-        createdBy: { name: 'Awa', siteId: 's-1' },
+        createdBy: { name: 'Awa', companyId: 's-1' },
       });
       database.courrier.update.mockImplementation(({ data }) =>
         Promise.resolve({ id: 'c-1', ...data }),
@@ -1069,9 +1169,9 @@ describe('MailService', () => {
       database.dossier.findUnique.mockResolvedValue({
         number: 'D-1',
         status: 'OPEN',
-        siteId: 's-1',
+        companyId: 's-1',
       });
-      database.site.findUnique.mockResolvedValue({
+      database.company.findUnique.mockResolvedValue({
         name: 'Douala',
         status: 'ACTIVE',
       });
@@ -1096,7 +1196,7 @@ describe('MailService', () => {
       database.dossier.findUnique.mockResolvedValue({
         number: 'D-1',
         status: 'CLOSED',
-        siteId: 's-1',
+        companyId: 's-1',
       });
 
       await expect(
@@ -1159,11 +1259,11 @@ describe('MailService', () => {
     });
     const responsible = (
       responsibleId: string | null,
-      siteResponsibleId: string | null = null,
+      companyResponsibleId: string | null = null,
     ) =>
       database.dossier.findUnique.mockResolvedValue({
         responsibleId,
-        site: { responsibleId: siteResponsibleId },
+        company: { responsibleId: companyResponsibleId },
       });
 
     describe('cancel / archive / unarchive', () => {
@@ -1185,7 +1285,7 @@ describe('MailService', () => {
 
         await service.cancel('c-1', 'Le client a retiré sa demande');
 
-        expect(database.courrier.update).toHaveBeenCalledWith(
+        expect(database.courrier.updateMany).toHaveBeenCalledWith(
           expect.objectContaining({
             data: {
               status: CourrierStatus.ANNULE,
@@ -1203,7 +1303,7 @@ describe('MailService', () => {
 
         await service.archive('c-1', 'Dossier soldé');
 
-        expect(database.courrier.update).toHaveBeenCalledWith(
+        expect(database.courrier.updateMany).toHaveBeenCalledWith(
           expect.objectContaining({
             data: {
               status: CourrierStatus.ARCHIVE,
@@ -1221,7 +1321,7 @@ describe('MailService', () => {
         );
 
         await expect(service.archive('c-1')).rejects.toBeInstanceOf(
-          BadRequestException,
+          ConflictException,
         );
       });
 
@@ -1231,7 +1331,7 @@ describe('MailService', () => {
         );
 
         await expect(service.archive('c-1')).rejects.toBeInstanceOf(
-          BadRequestException,
+          ConflictException,
         );
       });
 
@@ -1243,7 +1343,7 @@ describe('MailService', () => {
 
         await service.unarchive('c-1');
 
-        expect(database.courrier.update).toHaveBeenCalledWith(
+        expect(database.courrier.updateMany).toHaveBeenCalledWith(
           expect.objectContaining({
             data: {
               status: CourrierStatus.ANNULE,
@@ -1397,7 +1497,7 @@ describe('MailService', () => {
         );
 
         expect(database.courrier.updateMany).toHaveBeenCalledWith({
-          where: { id: 'c-1', status: { in: expect.any(Array) as unknown } },
+          where: { id: 'c-1', status: CourrierStatus.SIGNE },
           data: {
             status: CourrierStatus.ENVOYE,
             bordereauNumber: `BT-${new Date().getFullYear()}-000007`,
@@ -1457,7 +1557,7 @@ describe('MailService', () => {
             },
             'u-secretary',
           ),
-        ).rejects.toBeInstanceOf(BadRequestException);
+        ).rejects.toBeInstanceOf(ConflictException);
       });
 
       it('discharges a sent sortant with the discharged bordereau', async () => {
@@ -1504,26 +1604,44 @@ describe('MailService', () => {
         database.courrier.findUnique.mockResolvedValue(
           courrier(CourrierStatus.EN_TRAITEMENT, CourrierDirection.ENTRANT),
         );
-        database.instruction.updateMany.mockResolvedValue({ count: 2 });
+        database.instruction.findMany.mockResolvedValue([
+          { id: 'i-1', status: 'EN_COURS' },
+          { id: 'i-2', status: 'AFFECTEE' },
+        ]);
+        database.instruction.updateMany.mockResolvedValue({ count: 1 });
 
         await service.close('c-1', { note: 'Réponse envoyée' });
 
-        expect(database.instruction.updateMany).toHaveBeenCalledWith({
+        expect(database.instruction.findMany).toHaveBeenCalledWith({
           where: {
             courrierId: 'c-1',
             status: { notIn: ['TERMINEE', 'ANNULEE'] },
           },
+          select: { id: true, status: true },
+        });
+        // Each open instruction cancelled through the workflow engine
+        // (CANCEL_BY_COURRIER, a system change).
+        expect(database.instruction.updateMany).toHaveBeenCalledWith({
+          where: { id: 'i-1', status: 'EN_COURS' },
           data: { status: 'ANNULEE', cancellationReason: 'Effet clôturé' },
         });
-        expect(database.courrier.update).toHaveBeenCalledWith(
-          expect.objectContaining({
-            data: {
-              status: CourrierStatus.CLOTURE,
-              closedAt: expect.any(Date) as Date,
-              closingNote: 'Réponse envoyée',
-            },
-          }),
-        );
+        expect(database.instruction.updateMany).toHaveBeenCalledTimes(2);
+        expect(database.statusHistory.create).toHaveBeenCalledWith({
+          data: expect.objectContaining({
+            entity: 'Instruction',
+            entityId: 'i-2',
+            event: 'CANCEL_BY_COURRIER',
+            actorId: null,
+          }) as unknown,
+        });
+        expect(database.courrier.updateMany).toHaveBeenCalledWith({
+          where: { id: 'c-1', status: CourrierStatus.EN_TRAITEMENT },
+          data: {
+            status: CourrierStatus.CLOTURE,
+            closedAt: expect.any(Date) as Date,
+            closingNote: 'Réponse envoyée',
+          },
+        });
       });
 
       describe('who may close it', () => {
@@ -1538,10 +1656,10 @@ describe('MailService', () => {
 
         beforeEach(() => {
           database.instruction.updateMany.mockResolvedValue({ count: 0 });
-          // The registrant's site, then its responsible.
-          database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
-          database.site.findUnique.mockResolvedValue({
-            responsibleId: 'u-site',
+          // The registrant's company, then its responsible.
+          database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
+          database.company.findUnique.mockResolvedValue({
+            responsibleId: 'u-company',
           });
         });
 
@@ -1551,40 +1669,51 @@ describe('MailService', () => {
           await expect(
             service.close('c-1', {}, 'u-executant'),
           ).rejects.toBeInstanceOf(ForbiddenException);
-          expect(database.courrier.update).not.toHaveBeenCalled();
+          expect(database.courrier.updateMany).not.toHaveBeenCalled();
         });
 
         it.each([
           ['its designated responsible', 'u-owner'],
           ['its supervisor', 'u-sup'],
-          ["its site's responsible", 'u-site'],
+          ["its company's responsible", 'u-company'],
         ])('lets %s close it', async (_label, userId) => {
           database.courrier.findUnique.mockResolvedValue(open());
 
           await service.close('c-1', {}, userId);
 
-          expect(database.courrier.update).toHaveBeenCalled();
+          expect(database.courrier.updateMany).toHaveBeenCalled();
         });
 
-        it('lets a holder of COURRIER_CLOSE at its site close it', async () => {
+        it('lets a holder of incoming.close in its company close it', async () => {
           database.courrier.findUnique.mockResolvedValue(open());
-          rbac.sitesWithPermission.mockResolvedValue(['s-1']);
+          access.hasAtCompany.mockImplementation(
+            (_u: string, permission: string, companyId: string) =>
+              Promise.resolve(
+                permission === 'incoming.close' && companyId === 's-1',
+              ),
+          );
 
           await service.close('c-1', {}, 'u-chef-courrier');
 
-          expect(rbac.sitesWithPermission).toHaveBeenCalledWith(
+          expect(access.hasAtCompany).toHaveBeenCalledWith(
             'u-chef-courrier',
-            'COURRIER_CLOSE',
+            'incoming.close',
+            's-1',
           );
-          expect(database.courrier.update).toHaveBeenCalled();
+          expect(database.courrier.updateMany).toHaveBeenCalled();
         });
 
-        it('refuses COURRIER_CLOSE held at another site', async () => {
+        it('refuses incoming.close held at another company', async () => {
           database.courrier.findUnique.mockResolvedValue(open());
-          rbac.sitesWithPermission.mockResolvedValue(['s-2']);
+          access.hasAtCompany.mockImplementation(
+            (_u: string, permission: string, companyId: string) =>
+              Promise.resolve(
+                permission === 'incoming.close' && companyId === 's-2',
+              ),
+          );
 
           await expect(
-            service.close('c-1', {}, 'u-other-site'),
+            service.close('c-1', {}, 'u-other-company'),
           ).rejects.toBeInstanceOf(ForbiddenException);
         });
       });
@@ -1602,7 +1731,7 @@ describe('MailService', () => {
 
         await expect(
           service.submitForValidation('c-1', 'u-author'),
-        ).rejects.toBeInstanceOf(BadRequestException);
+        ).rejects.toBeInstanceOf(ConflictException);
         expect(database.courrier.update).not.toHaveBeenCalled();
       });
 
@@ -1613,7 +1742,7 @@ describe('MailService', () => {
 
         await expect(
           service.submitForValidation('c-1', 'u-author'),
-        ).rejects.toBeInstanceOf(BadRequestException);
+        ).rejects.toBeInstanceOf(ConflictException);
       });
 
       it("waits on the dossier's responsible and tells them", async () => {
@@ -1624,7 +1753,7 @@ describe('MailService', () => {
 
         await service.submitForValidation('c-1', 'u-author');
 
-        expect(database.courrier.update).toHaveBeenCalledWith(
+        expect(database.courrier.updateMany).toHaveBeenCalledWith(
           expect.objectContaining({
             data: {
               status: CourrierStatus.EN_ATTENTE_VALIDATION,
@@ -1641,16 +1770,16 @@ describe('MailService', () => {
         );
       });
 
-      it("falls back to the site's responsible", async () => {
+      it("falls back to the company's responsible", async () => {
         database.courrier.findUnique.mockResolvedValue(
           courrier(CourrierStatus.TRANSMIS, CourrierDirection.ENTRANT),
         );
-        responsible(null, 'u-site');
+        responsible(null, 'u-company');
 
         await service.submitForValidation('c-1', 'u-author');
 
         expect(notifications.create).toHaveBeenCalledWith(
-          expect.objectContaining({ recipientIds: ['u-site'] }),
+          expect.objectContaining({ recipientIds: ['u-company'] }),
         );
       });
 
@@ -1757,7 +1886,7 @@ describe('MailService', () => {
         );
 
         await expect(service.validate('c-1', 'u-chef')).rejects.toBeInstanceOf(
-          BadRequestException,
+          ConflictException,
         );
       });
 
@@ -1777,7 +1906,7 @@ describe('MailService', () => {
       database.courrier.findUnique.mockResolvedValue({
         id: 'c-1',
         createdById: actingId,
-        dossier: { site: { responsibleId: null } },
+        dossier: { company: { responsibleId: null } },
       });
     }
 
@@ -1792,11 +1921,11 @@ describe('MailService', () => {
       );
     });
 
-    it("allows the owning site's responsible", async () => {
+    it("allows the owning company's responsible", async () => {
       database.courrier.findUnique.mockResolvedValue({
         id: 'c-1',
         createdById: 'someone-else',
-        dossier: { site: { responsibleId: 'u-1' } },
+        dossier: { company: { responsibleId: 'u-1' } },
       });
       database.courrier.update.mockResolvedValue({ id: 'c-1' });
 
@@ -1805,13 +1934,16 @@ describe('MailService', () => {
       ).resolves.toBeDefined();
     });
 
-    it('allows a platform admin', async () => {
+    it('allows an administrator (role.assign) of its company', async () => {
       database.courrier.findUnique.mockResolvedValue({
         id: 'c-1',
         createdById: 'someone-else',
-        dossier: { site: { responsibleId: 'someone-else-too' } },
+        dossier: { company: { responsibleId: 'someone-else-too' } },
       });
-      rbac.hasGlobalPermission.mockResolvedValue(true);
+      // An administrator (role.assign) of its company.
+      access.hasAtCompany.mockImplementation((_u: string, permission: string) =>
+        Promise.resolve(permission === 'role.assign'),
+      );
       database.courrier.update.mockResolvedValue({ id: 'c-1' });
 
       await expect(
@@ -1823,7 +1955,7 @@ describe('MailService', () => {
       database.courrier.findUnique.mockResolvedValue({
         id: 'c-1',
         createdById: 'someone-else',
-        dossier: { site: { responsibleId: 'someone-else-too' } },
+        dossier: { company: { responsibleId: 'someone-else-too' } },
       });
 
       await expect(
@@ -1890,7 +2022,7 @@ describe('MailService', () => {
 
     it('rejects if contract does not belong to project', async () => {
       database.project.findUnique.mockResolvedValue({
-        siteId: 's-1',
+        companyId: 's-1',
         id: 'p-1',
         responsibleId: 'u-p-resp',
       });
@@ -1911,7 +2043,7 @@ describe('MailService', () => {
 
     it('dispatches with permission straight to TRANSMIS and tells the contract responsible', async () => {
       database.project.findUnique.mockResolvedValue({
-        siteId: 's-1',
+        companyId: 's-1',
         id: 'p-1',
         responsibleId: 'u-p-resp',
       });
@@ -1932,9 +2064,9 @@ describe('MailService', () => {
         contractId: 'ct-1',
         createdById: 'u-creator',
       });
-      // Dispatcher at the effet's site (its registrant's, s-1).
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
-      rbac.hasPermissionAtSite.mockResolvedValue(true);
+      // Dispatcher at the effet's company (its registrant's, s-1).
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
+      access.hasAtCompany.mockResolvedValue(true);
 
       const res = await service.dispatch(
         'c-1',
@@ -1949,7 +2081,7 @@ describe('MailService', () => {
           recipientIds: ['u-ct-resp'],
         }),
       );
-      expect(database.courrier.update).toHaveBeenCalledWith(
+      expect(database.courrier.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
             status: CourrierStatus.TRANSMIS,
@@ -1965,7 +2097,7 @@ describe('MailService', () => {
 
     it('stores proposal in EN_ATTENTE_TRANSMISSION when user lacks dispatch permission', async () => {
       database.project.findUnique.mockResolvedValue({
-        siteId: 's-1',
+        companyId: 's-1',
         id: 'p-1',
         responsibleId: 'u-p-resp',
       });
@@ -1973,7 +2105,7 @@ describe('MailService', () => {
         id: 'd-1',
         projectId: 'p-1',
         responsibleId: 'u-d-resp',
-        site: { responsibleId: 'u-s-resp' },
+        company: { responsibleId: 'u-s-resp' },
       });
       database.courrier.findUnique.mockResolvedValue(
         mockCourrier(CourrierStatus.ENREGISTRE),
@@ -1984,8 +2116,7 @@ describe('MailService', () => {
         proposedProjectId: 'p-1',
         proposedDossierId: 'd-1',
       });
-      rbac.hasPermission.mockResolvedValue(false);
-      rbac.hasGlobalPermission.mockResolvedValue(false);
+      access.has.mockResolvedValue(false);
 
       const res = await service.dispatch(
         'c-1',
@@ -1994,7 +2125,7 @@ describe('MailService', () => {
       );
 
       expect(res.status).toBe(CourrierStatus.EN_ATTENTE_TRANSMISSION);
-      expect(database.courrier.update).toHaveBeenCalledWith(
+      expect(database.courrier.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
             status: CourrierStatus.EN_ATTENTE_TRANSMISSION,
@@ -2008,7 +2139,7 @@ describe('MailService', () => {
 
     it('allows changing assignment on TRANSMIS when caller has permission and no instructions exist', async () => {
       database.project.findUnique.mockResolvedValue({
-        siteId: 's-1',
+        companyId: 's-1',
         id: 'p-1',
         responsibleId: 'u-p-resp',
       });
@@ -2025,9 +2156,9 @@ describe('MailService', () => {
         status: CourrierStatus.TRANSMIS,
         ownerId: 'u-new-owner',
       });
-      // Dispatcher at the effet's site (its registrant's, s-1).
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
-      rbac.hasPermissionAtSite.mockResolvedValue(true);
+      // Dispatcher at the effet's company (its registrant's, s-1).
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
+      access.hasAtCompany.mockResolvedValue(true);
 
       const res = await service.dispatch(
         'c-1',
@@ -2040,7 +2171,7 @@ describe('MailService', () => {
 
     it('rejects changing assignment on TRANSMIS with 409 if instructions exist', async () => {
       database.project.findUnique.mockResolvedValue({
-        siteId: 's-1',
+        companyId: 's-1',
         id: 'p-1',
         responsibleId: 'u-p-resp',
       });
@@ -2052,9 +2183,9 @@ describe('MailService', () => {
       database.courrier.findUnique.mockResolvedValue(
         mockCourrier(CourrierStatus.TRANSMIS, [{ id: 'ins-1' }]),
       );
-      // Dispatcher at the effet's site (its registrant's, s-1).
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
-      rbac.hasPermissionAtSite.mockResolvedValue(true);
+      // Dispatcher at the effet's company (its registrant's, s-1).
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
+      access.hasAtCompany.mockResolvedValue(true);
 
       await expect(
         service.dispatch(
@@ -2067,7 +2198,7 @@ describe('MailService', () => {
 
     it('rejects changing assignment on TRANSMIS with 409 if caller lacks permission', async () => {
       database.project.findUnique.mockResolvedValue({
-        siteId: 's-1',
+        companyId: 's-1',
         id: 'p-1',
         responsibleId: 'u-p-resp',
       });
@@ -2079,8 +2210,7 @@ describe('MailService', () => {
       database.courrier.findUnique.mockResolvedValue(
         mockCourrier(CourrierStatus.TRANSMIS, []),
       );
-      rbac.hasPermission.mockResolvedValue(false);
-      rbac.hasGlobalPermission.mockResolvedValue(false);
+      access.has.mockResolvedValue(false);
 
       await expect(
         service.dispatch(
@@ -2196,7 +2326,7 @@ describe('MailService', () => {
     });
   });
 
-  describe('rights at the effet site', () => {
+  describe('rights at the effet company', () => {
     it('refuses an inactive supervisor', async () => {
       database.courrier.findUnique.mockResolvedValue({
         id: 'c-1',
@@ -2212,10 +2342,10 @@ describe('MailService', () => {
       expect(database.courrier.update).not.toHaveBeenCalled();
     });
 
-    it('a dispatcher of another site only proposes', async () => {
+    it('a dispatcher of another company only proposes', async () => {
       database.project.findUnique.mockResolvedValue({
         id: 'p-1',
-        siteId: 's-1',
+        companyId: 's-1',
       });
       database.contract.findUnique.mockResolvedValue({
         id: 'ct-1',
@@ -2229,9 +2359,9 @@ describe('MailService', () => {
         dossier: null,
         createdById: 'u-creator',
       });
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
-      // COURRIER_DISPATCH somewhere, but not at s-1.
-      rbac.hasPermission.mockResolvedValue(true);
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
+      // incoming.dispatch in their own company, which is not s-1.
+      access.has.mockResolvedValue(true);
       database.courrier.update.mockResolvedValue({ id: 'c-1' });
 
       await service.dispatch(
@@ -2240,12 +2370,12 @@ describe('MailService', () => {
         'u-elsewhere',
       );
 
-      expect(rbac.hasPermissionAtSite).toHaveBeenCalledWith(
+      expect(access.hasAtCompany).toHaveBeenCalledWith(
         'u-elsewhere',
-        'COURRIER_DISPATCH',
+        'incoming.dispatch',
         's-1',
       );
-      expect(database.courrier.update).toHaveBeenCalledWith(
+      expect(database.courrier.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
             status: CourrierStatus.EN_ATTENTE_TRANSMISSION,
@@ -2275,7 +2405,7 @@ describe('MailService', () => {
 
       await expect(
         service.validateDispatch('c-1', 'u-validator'),
-      ).rejects.toBeInstanceOf(BadRequestException);
+      ).rejects.toBeInstanceOf(ConflictException);
     });
 
     it('rejects if no proposedProjectId', async () => {
@@ -2299,8 +2429,7 @@ describe('MailService', () => {
         dossierId: null,
         createdById: 'u-creator',
       });
-      rbac.hasGlobalPermission.mockResolvedValue(false);
-      rbac.hasPermission.mockResolvedValue(false);
+      access.has.mockResolvedValue(false);
       database.contract.findUnique.mockResolvedValue({
         id: 'ct-1',
         responsibleId: 'u-other-resp',
@@ -2322,9 +2451,9 @@ describe('MailService', () => {
         dossierId: null,
         createdById: 'u-creator',
       });
-      // Dispatcher at the effet's site (its registrant's, s-1).
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
-      rbac.hasPermissionAtSite.mockResolvedValue(true);
+      // Dispatcher at the effet's company (its registrant's, s-1).
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
+      access.hasAtCompany.mockResolvedValue(true);
       database.contract.findUnique.mockResolvedValue({
         id: 'ct-1',
         responsibleId: 'u-ct-resp',
@@ -2390,14 +2519,17 @@ describe('MailService', () => {
         dossierId: null,
         createdById: 'u-creator',
       });
-      // Dispatcher at the effet's site (its registrant's, s-1).
-      database.user.findUnique.mockResolvedValue({ siteId: 's-1' });
-      rbac.hasPermissionAtSite.mockResolvedValue(true);
+      // Dispatcher at the effet's company (its registrant's, s-1).
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
+      access.hasAtCompany.mockResolvedValue(true);
       database.dossier.findUnique.mockResolvedValue({
         id: 'd-1',
+        // An OPEN dossier: work starts on it (OPEN -> IN_PROGRESS).
+        status: 'OPEN',
+        companyId: 's-1',
         responsibleId: 'u-d-resp',
         contractId: 'ct-1',
-        site: { responsibleId: 'u-s-resp' },
+        company: { responsibleId: 'u-s-resp' },
       });
       database.courrier.findUniqueOrThrow.mockResolvedValue({
         id: 'c-1',
@@ -2412,6 +2544,218 @@ describe('MailService', () => {
 
       expect(res.status).toBe(CourrierStatus.TRANSMIS);
       expect(database.dossier.updateMany).toHaveBeenCalled();
+    });
+  });
+
+  describe('rejectDispatch', () => {
+    const proposed = (over: Record<string, unknown> = {}) => ({
+      id: 'c-1',
+      subject: 'Effet à dispatcher',
+      direction: CourrierDirection.ENTRANT,
+      status: CourrierStatus.EN_ATTENTE_TRANSMISSION,
+      proposedProjectId: 'p-1',
+      proposedContractId: null,
+      proposedDossierId: 'd-1',
+      proposedById: 'u-agent',
+      proposedAt: new Date('2026-11-14T08:00:00Z'),
+      dossierId: null,
+      createdById: 'u-creator',
+      ...over,
+    });
+    const REASON = 'Le dossier proposé est clôturé';
+
+    beforeEach(() => {
+      // A dispatch validator at the effet's company (its registrant's, s-1).
+      database.user.findUnique.mockResolvedValue({ companyId: 's-1' });
+      access.hasAtCompany.mockResolvedValue(true);
+    });
+
+    it('sends it back to the reception, clears the proposal and tells the proposer', async () => {
+      database.courrier.findUnique.mockResolvedValue(proposed());
+
+      const res = await service.rejectDispatch('c-1', REASON, 'u-validator');
+
+      expect(database.courrier.updateMany).toHaveBeenCalledWith({
+        where: { id: 'c-1', status: CourrierStatus.EN_ATTENTE_TRANSMISSION },
+        data: {
+          status: CourrierStatus.RECU,
+          proposedProjectId: null,
+          proposedContractId: null,
+          proposedDossierId: null,
+          proposedById: null,
+          proposedAt: null,
+          dispatchValidatedById: null,
+          dispatchValidatedAt: null,
+        },
+      });
+      expect(res.status).toBe(CourrierStatus.RECU);
+      expect(database.statusHistory.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          entity: 'Courrier',
+          entityId: 'c-1',
+          fromStatus: CourrierStatus.EN_ATTENTE_TRANSMISSION,
+          toStatus: CourrierStatus.RECU,
+          event: 'REJECT_DISPATCH',
+          reason: REASON,
+        }) as unknown,
+      });
+      expect(database.validation.create).toHaveBeenCalledWith({
+        data: {
+          courrierId: 'c-1',
+          validatorId: 'u-validator',
+          decision: ValidationDecision.REJETE,
+          motif: REASON,
+        },
+      });
+      expect(notifications.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'COURRIER_DISPATCH_REJECTED',
+          recipientIds: ['u-agent'],
+          courrierId: 'c-1',
+        }),
+      );
+    });
+
+    it('refuses an effet whose dispatching is not waiting (409)', async () => {
+      database.courrier.findUnique.mockResolvedValue(
+        proposed({ status: CourrierStatus.TRANSMIS }),
+      );
+
+      await expect(
+        service.rejectDispatch('c-1', REASON, 'u-validator'),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(database.courrier.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses who may not validate a dispatching at its company', async () => {
+      database.courrier.findUnique.mockResolvedValue(proposed());
+      access.hasAtCompany.mockResolvedValue(false);
+
+      await expect(
+        service.rejectDispatch('c-1', REASON, 'u-other'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(database.courrier.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses without the permission on the transition (incoming.dispatch.validate)', async () => {
+      database.courrier.findUnique.mockResolvedValue(proposed());
+      held = ALL_PERMISSIONS.filter(
+        (code) => code !== 'incoming.dispatch.validate',
+      );
+
+      await expect(
+        service.rejectDispatch('c-1', REASON, 'u-validator'),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+  });
+
+  describe('actions (effet page)', () => {
+    const effet = (over: Record<string, unknown> = {}) => ({
+      id: 'c-1',
+      subject: 'Effet',
+      direction: CourrierDirection.ENTRANT,
+      status: CourrierStatus.RECU,
+      dossierId: null,
+      contractId: null,
+      projectId: null,
+      createdById: 'u-creator',
+      ownerId: null,
+      supervisorId: null,
+      proposedProjectId: null,
+      instructions: [],
+      ...over,
+    });
+    const byName = (actions: ActionState[]): Record<string, ActionState> =>
+      Object.fromEntries(actions.map((a) => [a.action, a]));
+
+    beforeEach(() => {
+      database.courrier.count.mockResolvedValue(1); // visible
+      database.user.findUnique.mockResolvedValue({
+        companyId: 's-1',
+        company: { responsibleId: 'u-company' },
+      });
+      database.company.findUnique.mockResolvedValue({
+        responsibleId: 'u-company',
+      });
+    });
+
+    it('offers a dispatcher to dispatch a received entrant, and leaves out what they can never do', async () => {
+      database.courrier.findUnique.mockResolvedValue(effet());
+      // Dispatcher at s-1 (incoming.dispatch), nothing else at the company.
+      access.hasAtCompany.mockImplementation((_u: string, code: string) =>
+        Promise.resolve(code === 'incoming.dispatch'),
+      );
+      held = ['incoming.read', 'incoming.dispatch'];
+
+      const { actions } = await service.findOneDetailed('c-1', 'u-disp');
+      const states = byName(actions);
+
+      expect(states.dispatch).toEqual({ action: 'dispatch', enabled: true });
+      expect(states.close).toBeUndefined(); // neither designated nor incoming.close
+      expect(states.sign).toBeUndefined(); // an entrant
+      expect(states.rejectDispatch).toBeUndefined(); // no incoming.dispatch.validate
+      // Validated by the company's responsible, not by them.
+      expect(states.validate).toBeUndefined();
+      expect(states.validateDispatch).toEqual({
+        action: 'validateDispatch',
+        enabled: false,
+        reason: 'WRONG_STATUS',
+        params: { status: 'RECU' },
+      });
+    });
+
+    it('disables the decisions on a proposal for whoever may not validate it, with their reason', async () => {
+      database.courrier.findUnique.mockResolvedValue(
+        effet({
+          status: CourrierStatus.EN_ATTENTE_TRANSMISSION,
+          proposedProjectId: 'p-1',
+          proposedDossierId: 'd-1',
+        }),
+      );
+      access.hasAtCompany.mockResolvedValue(true);
+      held = ['incoming.read', 'incoming.dispatch.validate'];
+
+      const states = byName(
+        (await service.findOneDetailed('c-1', 'u-val')).actions,
+      );
+      expect(states.validateDispatch.enabled).toBe(true);
+      expect(states.rejectDispatch.enabled).toBe(true);
+      // An effet waiting for its dispatching can't be edited any more.
+      expect(states.edit).toMatchObject({
+        enabled: false,
+        reason: 'WRONG_STATUS',
+      });
+    });
+
+    it('lets the validator of a sortant decide, and its author only wait', async () => {
+      const sortant = effet({
+        direction: CourrierDirection.SORTANT,
+        status: CourrierStatus.EN_ATTENTE_VALIDATION,
+      });
+      database.courrier.findUnique.mockResolvedValue(sortant);
+      access.hasAtCompany.mockResolvedValue(false);
+      held = ['outgoing.read', 'outgoing.update', 'outgoing.send'];
+
+      const forValidator = byName(
+        (await service.findOneDetailed('c-1', 'u-company')).actions,
+      );
+      expect(forValidator.validate).toEqual({
+        action: 'validate',
+        enabled: true,
+      });
+      expect(forValidator.sign).toEqual({
+        action: 'sign',
+        enabled: false,
+        reason: 'WRONG_STATUS',
+        params: { status: 'EN_ATTENTE_VALIDATION' },
+      });
+
+      const forAuthor = byName(
+        (await service.findOneDetailed('c-1', 'u-creator')).actions,
+      );
+      expect(forAuthor.validate).toBeUndefined();
+      expect(forAuthor.cancel).toEqual({ action: 'cancel', enabled: true });
+      expect(forAuthor.dispatch).toBeUndefined(); // a sortant
     });
   });
 

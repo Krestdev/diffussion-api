@@ -1,5 +1,5 @@
 import PDFDocument from 'pdfkit';
-import { PDFDocument as PdfLib } from 'pdf-lib';
+import { PDFDocument as PdfLib, type PDFPage } from 'pdf-lib';
 
 // What the PDF of a fiche d'analyse shows.
 export interface AnalysisSheetPdfContent {
@@ -18,7 +18,13 @@ export interface AnalysisSheetPdfContent {
   allotissement?: string | null;
   maitreOuvrage?: string | null;
   dateRemise?: Date | null;
-  header?: [label: string, value: string | null][];
+  /** « number — title » of the linked dossier. */
+  dossier?: string | null;
+  /** « reference (or number) — title » of the linked contract. */
+  contrat?: string | null;
+  norme?: string | null;
+  /** The « Docs références », comma-separated. */
+  docsReferences?: string | null;
   items: {
     order: number;
     label: string;
@@ -37,12 +43,14 @@ export interface AnalysisSheetPdfContent {
   validator: { name: string | null; function: string | null };
   signedAt: Date | null;
   signatoryName: string | null;
-  /** The letterhead (PA·3): accent colour, a PNG logo, and an optional background. */
+  /**
+   * The letterhead (PA·3): accent colour, a PNG logo, and the page
+   * background (an A4 PDF, PNG or JPEG drawn behind every page).
+   */
   identity?: {
     color: string;
     logo: Buffer | null;
-    analysisBackground?: Buffer | null;
-    analysisBackgroundMime?: string | null;
+    background?: { data: Buffer; mimeType: string | null } | null;
   };
 }
 
@@ -74,105 +82,64 @@ function dateFr(d: Date | string | null | undefined): string {
 export async function renderAnalysisSheetPdf(
   content: AnalysisSheetPdfContent,
 ): Promise<Buffer> {
-  // Step 1: render the content layer with PDFKit.
-  const contentBuffer = await renderContent(content);
-
-  // Step 2: if a background is provided, stamp it behind every page.
-  const backgroundBuffer = content.identity?.analysisBackground ?? null;
-  if (!backgroundBuffer) return contentBuffer;
-
-  const mime = content.identity?.analysisBackgroundMime ?? null;
+  // The fiche itself (pdfkit), then its background behind every page.
+  const sheet = await renderContent(content);
+  const background = content.identity?.background;
+  if (!background) return sheet;
   try {
-    return await stampBackground(contentBuffer, backgroundBuffer, mime);
+    return await stampBackground(sheet, background.data, background.mimeType);
   } catch {
-    // A broken background never blocks the PDF — return the content as-is.
-    return contentBuffer;
+    return sheet; // A broken background never blocks the PDF.
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Background stamping
+// Background (pdfkit can draw an image but not another PDF's page: pdf-lib)
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Each page of `sheet` drawn over the background: an image covers the page,
+// centred; a PDF's first page is stretched to it.
 async function stampBackground(
-  contentBuffer: Buffer,
-  backgroundBuffer: Buffer,
-  mime: string | null,
+  sheet: Buffer,
+  background: Buffer,
+  mimeType: string | null,
 ): Promise<Buffer> {
-  const contentDoc = await PdfLib.load(contentBuffer);
-  const pages = contentDoc.getPages();
+  const source = await PdfLib.load(sheet);
+  const output = await PdfLib.create();
+  const pages = await output.embedPdf(source, source.getPageIndices());
 
-  const A4_WIDTH = 595.28;
-  const A4_HEIGHT = 841.89;
-
-  if (mime === 'image/png' || mime === 'image/jpeg') {
-    const outputDoc = await PdfLib.create();
+  let drawBackground: (page: PDFPage) => void;
+  if (mimeType === 'image/png' || mimeType === 'image/jpeg') {
     const image =
-      mime === 'image/jpeg'
-        ? await outputDoc.embedJpg(backgroundBuffer)
-        : await outputDoc.embedPng(backgroundBuffer);
-    const { width: imgW, height: imgH } = image.scale(1);
-    const contentPages = await outputDoc.copyPages(
-      contentDoc,
-      pages.map((_, i) => i),
-    );
-
-    for (const contentPage of contentPages) {
-      const { width, height } = contentPage.getSize();
-      const newPage = outputDoc.addPage([width, height]);
-
-      // Background layer
-      const scale = Math.max(width / imgW, height / imgH);
-      const drawW = imgW * scale;
-      const drawH = imgH * scale;
-      newPage.drawImage(image, {
-        x: (width - drawW) / 2,
-        y: (height - drawH) / 2,
-        width: drawW,
-        height: drawH,
+      mimeType === 'image/jpeg'
+        ? await output.embedJpg(background)
+        : await output.embedPng(background);
+    drawBackground = (page) => {
+      const { width, height } = page.getSize();
+      const scale = Math.max(width / image.width, height / image.height);
+      page.drawImage(image, {
+        x: (width - image.width * scale) / 2,
+        y: (height - image.height * scale) / 2,
+        width: image.width * scale,
+        height: image.height * scale,
       });
-
-      // Content layer on top
-      const idx = contentPages.indexOf(contentPage);
-      const [embedded] = await outputDoc.embedPdf(contentDoc, [idx]);
-      newPage.drawPage(embedded, { x: 0, y: 0, width, height });
-    }
-
-    return Buffer.from(await outputDoc.save());
+    };
   } else {
-    // PDF background
-    const bgDoc = await PdfLib.load(backgroundBuffer);
-    const bgPage = bgDoc.getPages()[0];
-    if (!bgPage) return contentBuffer;
-
-    const outputDoc = await PdfLib.create();
-    const [embeddedBg] = await outputDoc.embedPdf(bgDoc, [0]);
-    const bgW = bgPage.getWidth() || A4_WIDTH;
-    const bgH = bgPage.getHeight() || A4_HEIGHT;
-    const contentPages = await outputDoc.copyPages(
-      contentDoc,
-      pages.map((_, i) => i),
-    );
-
-    for (const contentPage of contentPages) {
-      const { width, height } = contentPage.getSize();
-      const newPage = outputDoc.addPage([width, height]);
-
-      newPage.drawPage(embeddedBg, {
-        x: 0,
-        y: 0,
-        xScale: width / bgW,
-        yScale: height / bgH,
-        opacity: 1,
-      });
-
-      const idx = contentPages.indexOf(contentPage);
-      const [embedded] = await outputDoc.embedPdf(contentDoc, [idx]);
-      newPage.drawPage(embedded, { x: 0, y: 0, width, height });
-    }
-
-    return Buffer.from(await outputDoc.save());
+    const backgroundPdf = await PdfLib.load(background);
+    if (!backgroundPdf.getPageCount()) return sheet;
+    const [first] = await output.embedPdf(backgroundPdf, [0]);
+    drawBackground = (page) => {
+      const { width, height } = page.getSize();
+      page.drawPage(first, { x: 0, y: 0, width, height });
+    };
   }
+
+  for (const embedded of pages) {
+    const page = output.addPage([embedded.width, embedded.height]);
+    drawBackground(page);
+    page.drawPage(embedded, { x: 0, y: 0 });
+  }
+  return Buffer.from(await output.save());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -343,7 +310,8 @@ function renderContent(content: AnalysisSheetPdfContent): Promise<Buffer> {
 
     // ── 2. METADATA GRID — as the fiche shows on screen ─────────────
     // Left: 3 rows, Remise (double), then 4 rows. Right: Projet (4 rows),
-    // Mode, then 4 rows. Both sides are 9 rows high.
+    // Mode, then 4 rows. Both sides are 9 rows high; up to 2 full-width
+    // rows follow (Dossier/Contrat, Norme/Docs références).
     const RH = 16;
     const LEFT_W = Math.round(CW * 0.55);
     const RIGHT_W = CW - LEFT_W;
@@ -523,7 +491,26 @@ function renderContent(content: AnalysisSheetPdfContent): Promise<Buffer> {
       ry += RH;
     }
 
-    y += RH * 9 + 16;
+    y += RH * 9;
+
+    // Dossier | Contrat, then Norme | Docs références, on the grid's two
+    // columns. A row with neither value is left out.
+    for (const [l1, v1, l2, v2] of [
+      ['Dossier', content.dossier, 'Contrat', content.contrat],
+      ['Norme', content.norme, 'Docs références', content.docsReferences],
+    ] as [
+      string,
+      string | null | undefined,
+      string,
+      string | null | undefined,
+    ][]) {
+      if (!v1 && !v2) continue;
+      fullRow(M, y, LBL, LEFT_W, l1, v1);
+      fullRow(RX, y, RL, RIGHT_W, l2, v2);
+      y += RH;
+    }
+
+    y += 16;
 
     // An opinion as on screen: its coloured badge, dark text.
     function opinionBadge(

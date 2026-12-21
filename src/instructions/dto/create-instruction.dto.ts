@@ -11,7 +11,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
-import { InstructionPriority } from 'generated/prisma/enums';
+import { InstructionPriority } from '../../generated/prisma/enums';
 
 export class CreateInstructionLivrableDto {
   @ApiProperty({ example: 'Rapport de conformité' })
@@ -91,7 +91,7 @@ export class CreateInstructionsDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsUUID('4', { each: true })
+  @IsUUID('all', { each: true })
   executantIds?: string[];
 
   @ApiPropertyOptional({
@@ -107,7 +107,7 @@ export class CreateInstructionsDto {
       'Who decides on the livrables first, before the superviseur. Not one of the executants. Without one, the superviseur decides from the start.',
   })
   @IsOptional()
-  @IsUUID('4')
+  @IsUUID('all')
   validateurId?: string;
 
   @ApiPropertyOptional({

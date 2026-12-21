@@ -1,5 +1,6 @@
+import { CoreAuthGuard } from '../../auth/guards/core-auth.guard';
 import { Test, TestingModule } from '@nestjs/testing';
-import { PermissionGuard } from '../../auth/rbac/permission.guard';
+import { PermissionsGuard } from '../../auth/access/permissions.guard';
 import { MailController } from './mail.controller';
 import { MailService } from './mail.service';
 
@@ -19,13 +20,16 @@ describe('MailController', () => {
       send: jest.fn(),
       cancel: jest.fn(),
       discharge: jest.fn(),
+      rejectDispatch: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [MailController],
       providers: [{ provide: MailService, useValue: service }],
     })
-      .overrideGuard(PermissionGuard)
+      .overrideGuard(PermissionsGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(CoreAuthGuard)
       .useValue({ canActivate: () => true })
       .compile();
 
@@ -40,7 +44,12 @@ describe('MailController', () => {
     controller.submitForValidation('c-1', {
       sub: 'u-1',
       email: 'u@x.com',
-      refreshToken: 'r',
+      name: 'U',
+      companyId: 's-1',
+      sid: 'sid-1',
+      impersonator: null,
+      permissions: new Set<string>(),
+      platformAdmin: false,
     });
     expect(service.submitForValidation).toHaveBeenCalledWith('c-1', 'u-1');
   });
@@ -56,7 +65,16 @@ describe('MailController', () => {
     ] as Express.Multer.File[];
     controller.create(
       dto,
-      { sub: 'u-1', email: 'u@x.com', refreshToken: 'r' },
+      {
+        sub: 'u-1',
+        email: 'u@x.com',
+        name: 'U',
+        companyId: 's-1',
+        sid: 'sid-1',
+        impersonator: null,
+        permissions: new Set<string>(),
+        platformAdmin: false,
+      },
       files,
     );
     expect(service.create).toHaveBeenCalledWith(dto, 'u-1', files);
@@ -82,5 +100,40 @@ describe('MailController', () => {
     });
     expect(transformed.documents).toHaveLength(1);
     expect(transformed.documents[0].name).toBe('DSF');
+  });
+
+  it('rejectDispatch() forwards the reason and the current user', () => {
+    controller.rejectDispatch(
+      'c-1',
+      { reason: 'Le dossier proposé est clôturé' },
+      {
+        sub: 'u-1',
+        email: 'u@x.com',
+        name: 'U',
+        companyId: 's-1',
+        sid: 'sid-1',
+        impersonator: null,
+        permissions: new Set<string>(),
+        platformAdmin: false,
+      },
+    );
+    expect(service.rejectDispatch).toHaveBeenCalledWith(
+      'c-1',
+      'Le dossier proposé est clôturé',
+      'u-1',
+    );
+  });
+
+  it('RejectDispatchDto wants a reason of 10 characters at least, trimmed', async () => {
+    const { ValidationPipe } = await import('@nestjs/common');
+    const { RejectDispatchDto } = await import('./dto/reject-dispatch.dto');
+    const pipe = new ValidationPipe({ whitelist: true, transform: true });
+    const check = (body: unknown) =>
+      pipe.transform(body, { type: 'body', metatype: RejectDispatchDto });
+    await expect(check({ reason: '   non merci   ' })).rejects.toBeDefined();
+    await expect(check({})).rejects.toBeDefined();
+    await expect(
+      check({ reason: '  Le dossier proposé est clôturé  ' }),
+    ).resolves.toEqual({ reason: 'Le dossier proposé est clôturé' });
   });
 });

@@ -12,22 +12,19 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
-import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { PermissionGuard } from '../auth/rbac/permission.guard';
-import { PermissionCode } from '../auth/rbac/rbac.constants';
-import {
-  PlatformOnly,
-  RequirePermission,
-} from '../auth/rbac/require-permission.decorator';
-import { JwtPayloadWithRefreshToken } from '../auth/types/jwt-payload.type';
-import { NotificationStatus } from '../../generated/prisma/client';
+import { CoreAuthGuard } from '../auth/guards/core-auth.guard';
+import { PermissionsGuard } from '../auth/access/permissions.guard';
+import { Permission } from '../auth/permissions';
+import { PlatformAdmin, RequirePermissions } from '../auth/access/decorators';
+import { AuthUser } from '../auth/types/auth-user.type';
+import { NotificationStatus } from '../generated/prisma/client';
 import { CreateNotificationDto } from './dto/create-notification.dto';
 import { SetNotificationPreferencesDto } from './dto/set-notification-preferences.dto';
 import { NotificationsService } from './notifications.service';
 
 @ApiTags('notifications')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard, PermissionGuard)
+@UseGuards(CoreAuthGuard, PermissionsGuard)
 @Controller('notifications')
 export class NotificationsController {
   constructor(private readonly notificationsService: NotificationsService) {}
@@ -37,43 +34,43 @@ export class NotificationsController {
   // reserved to platform administrators. The inbox routes below stay open
   // to every user, for their own notifications.
   @Post()
-  @RequirePermission(PermissionCode.AdminManageUsers)
-  @PlatformOnly()
+  @RequirePermissions(Permission.ROLE_ASSIGN)
+  @PlatformAdmin()
   create(@Body() dto: CreateNotificationDto) {
     return this.notificationsService.create(dto);
   }
 
   // Each user chooses which notifications they receive.
   @Get('preferences')
-  getPreferences(@CurrentUser() user: JwtPayloadWithRefreshToken) {
+  getPreferences(@CurrentUser() user: AuthUser) {
     return this.notificationsService.getPreferences(user.sub);
   }
 
   @Put('preferences')
   setPreferences(
     @Body() dto: SetNotificationPreferencesDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.notificationsService.setPreferences(user.sub, dto.preferences);
   }
 
   @Get('me')
   findMine(
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
     @Query('status') status?: NotificationStatus,
   ) {
     return this.notificationsService.findMine(user.sub, status);
   }
 
   @Patch('read-all')
-  markAllRead(@CurrentUser() user: JwtPayloadWithRefreshToken) {
+  markAllRead(@CurrentUser() user: AuthUser) {
     return this.notificationsService.markAllRead(user.sub);
   }
 
   @Patch(':id/read')
   markRead(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.notificationsService.markStatus(
       id,
@@ -85,7 +82,7 @@ export class NotificationsController {
   @Patch(':id/archive')
   archive(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.notificationsService.markStatus(
       id,

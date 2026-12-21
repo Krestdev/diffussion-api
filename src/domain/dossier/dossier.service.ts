@@ -13,11 +13,11 @@ import {
   InstructionStatus,
   Prisma,
   UserStatus,
-} from '../../../generated/prisma/client';
+} from '../../generated/prisma/client';
 import { ActivityService } from '../../activity/activity.service';
 import { AuditLog } from '../../activity/decorators/audit-log.decorator';
-import { PermissionCode } from '../../auth/rbac/rbac.constants';
-import { RbacService } from '../../auth/rbac/rbac.service';
+import { Permission } from '../../auth/permissions';
+import { AccessService } from '../../auth/access/access.service';
 import { SetAccessDto } from '../../common/dto/access.dto';
 import {
   DEFAULT_TAKE,
@@ -30,20 +30,29 @@ import {
 } from '../../common/utils/livrable-history';
 import { visibleDossierWhere } from '../../common/utils/dossier-visibility';
 import { createWithUniqueReference } from '../../common/utils/generate-reference';
-import { assertSiteActive } from '../../common/utils/referential-guards';
+import { assertCompanyActive } from '../../common/utils/referential-guards';
 import {
-  assertProjectOfSite,
+  assertProjectOfCompany,
   assertProjectTakesDossiers,
-} from '../../common/utils/site-referentials';
+} from '../../common/utils/company-referentials';
 import { assertDossierTypeUsable } from '../../referentials/dossier-type/dossier-type.service';
 import { DatabaseService } from '../../database/database.service';
 import { NotificationsService } from '../../notifications/notifications.service';
+import { can } from '../../auth/access/permission-checks';
+import {
+  ActionBlockReason,
+  ActionStates,
+  blocked,
+  needsStatus,
+} from '../../workflow/action-states';
+import { WorkflowService } from '../../workflow/workflow.service';
 import { CreateDossierDto } from './dto/create-dossier.dto';
+import { DOSSIER_STATES, DossierEvent } from './dossier.states';
 import { FindDossiersQueryDto } from './dto/find-dossiers.query.dto';
 import { UpdateDossierDto } from './dto/update-dossier.dto';
 
 const dossierInclude = {
-  site: true,
+  company: true,
   category: true,
   project: true,
   contract: {
@@ -65,6 +74,14 @@ const TERMINAL_INSTRUCTION_STATUSES: InstructionStatus[] = [
 
 // Statuses that turn LATE once the due date has passed (and that a LATE
 // dossier returns from, as IN_PROGRESS, when its due date is pushed back).
+// Still being worked on: editable (RG-DOS-007).
+const ACTIVE_STATUSES: DossierStatus[] = [
+  DossierStatus.OPEN,
+  DossierStatus.IN_PROGRESS,
+  DossierStatus.PENDING,
+  DossierStatus.LATE,
+];
+
 const LATENESS_ELIGIBLE_STATUSES: DossierStatus[] = [
   DossierStatus.OPEN,
   DossierStatus.IN_PROGRESS,
@@ -95,10 +112,11 @@ function paging(query: PaginationQueryDto) {
 export class DossierService {
   constructor(
     private readonly database: DatabaseService,
-    private readonly rbac: RbacService,
+    private readonly access: AccessService,
     // Read by @AuditLog through `this.activity`.
     private readonly activity: ActivityService,
     private readonly notifications: NotificationsService,
+    private readonly workflow: WorkflowService,
   ) {}
 
   @AuditLog({
@@ -107,11 +125,11 @@ export class DossierService {
     operation: 'CREATE',
   })
   async create(dto: CreateDossierDto, createdById: string) {
-    await assertSiteActive(this.database, dto.siteId);
+    await assertCompanyActive(this.database, dto.companyId);
     const responsibleId = dto.responsibleId ?? createdById;
-    await this.assertEligibleResponsible(responsibleId, dto.siteId);
+    await this.assertEligibleResponsible(responsibleId, dto.companyId);
     if (dto.typeId) {
-      await assertDossierTypeUsable(this.database, dto.typeId, dto.siteId);
+      await assertDossierTypeUsable(this.database, dto.typeId, dto.companyId);
     }
 
     const projectId = await this.projectUnderContract(
@@ -119,7 +137,7 @@ export class DossierService {
       dto.projectId,
     );
     if (projectId) {
-      await assertProjectOfSite(this.database, projectId, dto.siteId);
+      await assertProjectOfCompany(this.database, projectId, dto.companyId);
       if (!dto.contractId) {
         await assertProjectTakesDossiers(this.database, projectId);
       }
@@ -132,20 +150,29 @@ export class DossierService {
       openedAt,
     );
     const create = (number: string) =>
-      this.database.dossier.create({
-        data: {
-          ...data,
-          projectId,
-          number,
-          openedAt,
-          dueDate,
-          status: statusForDueDate(DossierStatus.OPEN, dueDate),
-          retentionUntil,
-          keywords: keywords ?? [],
-          responsibleId,
-          createdById,
-        },
-        include: dossierInclude,
+      this.database.$transaction(async (tx) => {
+        const created = await tx.dossier.create({
+          data: {
+            ...data,
+            projectId,
+            number,
+            openedAt,
+            dueDate,
+            status: statusForDueDate(DossierStatus.OPEN, dueDate),
+            retentionUntil,
+            keywords: keywords ?? [],
+            responsibleId,
+            createdById,
+          },
+          include: dossierInclude,
+        });
+        await this.workflow.record(tx, {
+          table: DOSSIER_STATES,
+          entityId: created.id,
+          toStatus: created.status,
+          companyId: created.companyId,
+        });
+        return created;
       });
     if (!givenNumber) {
       return createWithUniqueReference('D', create);
@@ -165,7 +192,7 @@ export class DossierService {
     const where: Prisma.DossierWhereInput = {
       status: query.status,
       priority: query.priority,
-      siteId: query.siteId,
+      companyId: query.companyId,
       responsibleId: query.responsibleId,
       projectId: query.projectId,
       contractId: query.contractId,
@@ -185,12 +212,12 @@ export class DossierService {
     if (userId) {
       where.AND = [
         visibleDossierWhere(userId),
-        // Only the sites where the caller may read dossiers.
-        await this.rbac.siteFilter(
+        // Only the companies where the caller may read dossiers.
+        await this.access.companyFilter(
           userId,
-          PermissionCode.DossierRead,
-          (siteId) => ({
-            siteId,
+          Permission.DOSSIER_READ,
+          (companyId) => ({
+            companyId,
           }),
         ),
       ];
@@ -254,34 +281,37 @@ export class DossierService {
       );
     }
 
-    // RG-DOS-003: the owning site drives eligibility and access,
+    // RG-DOS-003: the owning company drives eligibility and access,
     // so moving a dossier is an administrative act, not a plain edit.
-    const siteChanged =
-      dto.siteId !== undefined && dto.siteId !== dossier.siteId;
-    if (siteChanged) {
-      const canMove = await this.rbac.hasPermission(
+    const companyChanged =
+      dto.companyId !== undefined && dto.companyId !== dossier.companyId;
+    if (companyChanged) {
+      const canMove = await this.access.has(
         actingUserId,
-        PermissionCode.AdminManageSites,
+        Permission.COMPANY_UPDATE,
       );
       if (!canMove) {
         throw new ForbiddenException(
-          `Moving a dossier to another site requires ${PermissionCode.AdminManageSites}`,
+          `Moving a dossier to another company requires ${Permission.COMPANY_UPDATE}`,
         );
       }
-      await assertSiteActive(this.database, dto.siteId!);
+      await assertCompanyActive(this.database, dto.companyId!);
     }
 
-    const targetSiteId = dto.siteId ?? dossier.siteId;
-    // Its kind stays one of its site's active types.
-    if (dto.typeId && (dto.typeId !== dossier.typeId || siteChanged)) {
-      await assertDossierTypeUsable(this.database, dto.typeId, targetSiteId);
+    const targetCompanyId = dto.companyId ?? dossier.companyId;
+    // Its kind stays one of its company's active types.
+    if (dto.typeId && (dto.typeId !== dossier.typeId || companyChanged)) {
+      await assertDossierTypeUsable(this.database, dto.typeId, targetCompanyId);
     }
     const targetResponsibleId = dto.responsibleId ?? dossier.responsibleId;
     if (
       targetResponsibleId &&
-      (siteChanged || targetResponsibleId !== dossier.responsibleId)
+      (companyChanged || targetResponsibleId !== dossier.responsibleId)
     ) {
-      await this.assertEligibleResponsible(targetResponsibleId, targetSiteId);
+      await this.assertEligibleResponsible(
+        targetResponsibleId,
+        targetCompanyId,
+      );
     }
 
     const retentionUntil =
@@ -296,11 +326,15 @@ export class DossierService {
             dto.projectId !== undefined ? dto.projectId : dossier.projectId,
           )
         : undefined;
-    // Its project is of its site.
+    // Its project is of its company.
     const targetProjectId =
       projectId !== undefined ? projectId : dossier.projectId;
-    if (targetProjectId && (projectId !== undefined || siteChanged)) {
-      await assertProjectOfSite(this.database, targetProjectId, targetSiteId);
+    if (targetProjectId && (projectId !== undefined || companyChanged)) {
+      await assertProjectOfCompany(
+        this.database,
+        targetProjectId,
+        targetCompanyId,
+      );
     }
     const targetContractId =
       dto.contractId !== undefined ? dto.contractId : dossier.contractId;
@@ -311,18 +345,33 @@ export class DossierService {
     const dueDateChanged = 'dueDate' in dto;
     const dueDate = rawDueDate ? new Date(rawDueDate) : null;
 
-    return this.database.dossier.update({
-      where: { id },
-      data: {
-        ...data,
-        projectId,
-        keywords,
-        retentionUntil,
-        ...(dueDateChanged
-          ? { dueDate, status: statusForDueDate(dossier.status, dueDate) }
-          : {}),
-      },
-      include: dossierInclude,
+    // A due date moved past (or back before) today changes the status (DUE_DATE_CHANGED).
+    const status = dueDateChanged
+      ? statusForDueDate(dossier.status, dueDate)
+      : dossier.status;
+    return this.database.$transaction(async (tx) => {
+      if (status !== dossier.status) {
+        await this.workflow.transition(tx, {
+          table: DOSSIER_STATES,
+          delegate: tx.dossier,
+          entityId: id,
+          event: 'DUE_DATE_CHANGED',
+          from: dossier.status,
+          to: status,
+          companyId: dossier.companyId,
+        });
+      }
+      return tx.dossier.update({
+        where: { id },
+        data: {
+          ...data,
+          projectId,
+          keywords,
+          retentionUntil,
+          ...(dueDateChanged ? { dueDate } : {}),
+        },
+        include: dossierInclude,
+      });
     });
   }
 
@@ -335,22 +384,10 @@ export class DossierService {
     operation: 'UPDATE',
   })
   async close(id: string) {
-    await this.ensureMutable(id);
+    const dossier = await this.findOne(id);
+    this.workflow.assertAllowed(DOSSIER_STATES, dossier.status, 'CLOSE');
 
-    const [pending, awaitingValidation] = await Promise.all([
-      this.database.instruction.count({
-        where: {
-          dossierId: id,
-          status: { notIn: TERMINAL_INSTRUCTION_STATUSES },
-        },
-      }),
-      this.database.courrier.count({
-        where: {
-          dossierId: id,
-          status: CourrierStatus.EN_ATTENTE_VALIDATION,
-        },
-      }),
-    ]);
+    const { pending, awaitingValidation } = await this.openWork(id);
     if (pending > 0) {
       throw new BadRequestException(
         `${pending} instruction(s) are still open — a dossier can only be closed once every instruction is terminated or cancelled`,
@@ -362,11 +399,7 @@ export class DossierService {
       );
     }
 
-    return this.database.dossier.update({
-      where: { id },
-      data: { status: DossierStatus.CLOSED, closedAt: new Date() },
-      include: dossierInclude,
-    });
+    return this.move(dossier, 'CLOSE', { closedAt: new Date() });
   }
 
   // RG-DOS-008: reopening is described as an exceptional procedure decided
@@ -379,18 +412,13 @@ export class DossierService {
   })
   async reopen(id: string) {
     const dossier = await this.findOne(id);
-    if (dossier.status !== DossierStatus.CLOSED) {
-      throw new BadRequestException('Only a closed dossier can be reopened');
-    }
-    return this.database.dossier.update({
-      where: { id },
-      data: {
-        status: statusForDueDate(DossierStatus.IN_PROGRESS, dossier.dueDate),
-        closedAt: null,
-        archivedAt: null,
-      },
-      include: dossierInclude,
-    });
+    this.workflow.assertAllowed(DOSSIER_STATES, dossier.status, 'REOPEN');
+    return this.move(
+      dossier,
+      'REOPEN',
+      { closedAt: null, archivedAt: null },
+      statusForDueDate(DossierStatus.IN_PROGRESS, dossier.dueDate),
+    );
   }
 
   // 10.8.3: a dossier must be closed before it is eligible for archiving.
@@ -401,18 +429,13 @@ export class DossierService {
   })
   async archive(id: string, reason?: string) {
     const dossier = await this.findOne(id);
-    if (dossier.status !== DossierStatus.CLOSED) {
-      throw new BadRequestException('Only a closed dossier can be archived');
-    }
-    return this.database.dossier.update({
-      where: { id },
-      data: {
-        status: DossierStatus.ARCHIVED,
-        archivedAt: new Date(),
-        archiveReason: reason ?? null,
-      },
-      include: dossierInclude,
-    });
+    return this.move(
+      dossier,
+      'ARCHIVE',
+      { archivedAt: new Date(), archiveReason: reason ?? null },
+      undefined,
+      reason,
+    );
   }
 
   // Inverse of archive() — brings a dossier back to CLOSED (not straight to
@@ -427,18 +450,13 @@ export class DossierService {
   async unarchive(id: string, note?: string) {
     void note; // Read by @AuditLog.
     const dossier = await this.findOne(id);
-    if (dossier.status !== DossierStatus.ARCHIVED) {
-      throw new BadRequestException('Only an archived dossier can be restored');
-    }
-    return this.database.dossier.update({
-      where: { id },
-      data: {
-        status: DossierStatus.CLOSED,
-        archivedAt: null,
-        archiveReason: null,
-      },
-      include: dossierInclude,
-    });
+    return this.move(
+      dossier,
+      'UNARCHIVE',
+      { archivedAt: null, archiveReason: null },
+      undefined,
+      note,
+    );
   }
 
   async getCourriers(id: string, query: PaginationQueryDto, userId?: string) {
@@ -551,7 +569,8 @@ export class DossierService {
   async getAccess(id: string, userId?: string) {
     await this.findOne(id, userId);
     return this.database.dossierAccess.findMany({
-      where: { dossierId: id },
+      // Not the people deleted in the core (C9).
+      where: { dossierId: id, user: { deletedAt: null } },
       include: dossierAccessInclude,
       orderBy: { createdAt: 'asc' },
     });
@@ -658,15 +677,15 @@ export class DossierService {
   }
 
   // RG-DOS-004: the responsible must be able to act on the dossier —
-  // an active user of its owning site (they validate its courriers, and
-  // notifications are resolved through the users' sites).
-  private async assertEligibleResponsible(userId: string, siteId: string) {
+  // an active user of its owning company (they validate its courriers, and
+  // notifications are resolved through the users' companies).
+  private async assertEligibleResponsible(userId: string, companyId: string) {
     const user = await this.database.user.findUnique({
       where: { id: userId },
       select: {
         name: true,
         status: true,
-        siteId: true,
+        companyId: true,
       },
     });
     if (!user) {
@@ -677,9 +696,9 @@ export class DossierService {
         `${user.name} is suspended and cannot be responsible for a dossier`,
       );
     }
-    if (user.siteId !== siteId) {
+    if (user.companyId !== companyId) {
       throw new BadRequestException(
-        `${user.name} does not belong to the dossier's site — pick another responsible`,
+        `${user.name} does not belong to the dossier's company — pick another responsible`,
       );
     }
   }
@@ -703,6 +722,109 @@ export class DossierService {
     const until = new Date(openedAt);
     until.setMonth(until.getMonth() + category.retentionMonths);
     return until;
+  }
+
+  /** A dossier with the actions the signed-in person may take on it (GET /dossiers/:id). */
+  async detail(id: string, userId?: string) {
+    const dossier = await this.findOne(id, userId);
+    return { ...dossier, actions: await this.actionsOf(dossier) };
+  }
+
+  /**
+   * Every action on the dossier the person's permissions allow, disabled with the reason it
+   * is blocked now (owner standard: hidden when the role can never do it).
+   */
+  async actionsOf(dossier: { id: string; status: DossierStatus }) {
+    const status = dossier.status;
+    const actions = new ActionStates<
+      'edit' | 'close' | 'reopen' | 'archive' | 'unarchive'
+    >();
+    actions.addIf(
+      can(Permission.DOSSIER_UPDATE),
+      'edit',
+      !ACTIVE_STATUSES.includes(status) &&
+        blocked(ActionBlockReason.WRONG_STATUS, { status }),
+    );
+    if (can(Permission.DOSSIER_CLOSE)) {
+      const wrong = needsStatus(DOSSIER_STATES, status, 'CLOSE');
+      const work = wrong ? null : await this.openWork(dossier.id);
+      actions.add(
+        'close',
+        wrong,
+        !!work?.pending &&
+          blocked(ActionBlockReason.INSTRUCTIONS_OPEN, {
+            count: String(work.pending),
+          }),
+        !!work?.awaitingValidation &&
+          blocked(ActionBlockReason.PREREQUISITE_MISSING, {
+            missing: 'COURRIER_VALIDATION',
+            count: String(work.awaitingValidation),
+          }),
+      );
+    }
+    actions.addIf(
+      can(Permission.DOSSIER_REOPEN),
+      'reopen',
+      needsStatus(DOSSIER_STATES, status, 'REOPEN'),
+    );
+    const archiver = can(Permission.DOSSIER_ARCHIVE);
+    actions.addIf(
+      archiver,
+      'archive',
+      needsStatus(DOSSIER_STATES, status, 'ARCHIVE'),
+    );
+    actions.addIf(
+      archiver,
+      'unarchive',
+      needsStatus(DOSSIER_STATES, status, 'UNARCHIVE'),
+    );
+    return actions.all;
+  }
+
+  // RG-DOS-005: what keeps a dossier from closing.
+  private async openWork(id: string) {
+    const [pending, awaitingValidation] = await Promise.all([
+      this.database.instruction.count({
+        where: {
+          dossierId: id,
+          status: { notIn: TERMINAL_INSTRUCTION_STATUSES },
+        },
+      }),
+      this.database.courrier.count({
+        where: {
+          dossierId: id,
+          status: CourrierStatus.EN_ATTENTE_VALIDATION,
+        },
+      }),
+    ]);
+    return { pending, awaitingValidation };
+  }
+
+  // One status change through the workflow engine (StatusHistory), with its fields.
+  private async move(
+    dossier: { id: string; status: DossierStatus; companyId: string },
+    event: DossierEvent,
+    data: Prisma.DossierUncheckedUpdateInput,
+    to?: DossierStatus,
+    reason?: string,
+  ) {
+    return this.database.$transaction(async (tx) => {
+      await this.workflow.transition(tx, {
+        table: DOSSIER_STATES,
+        delegate: tx.dossier,
+        entityId: dossier.id,
+        event,
+        from: dossier.status,
+        to,
+        reason,
+        data,
+        companyId: dossier.companyId,
+      });
+      return tx.dossier.findUniqueOrThrow({
+        where: { id: dossier.id },
+        include: dossierInclude,
+      });
+    });
   }
 
   private async ensureMutable(id: string) {

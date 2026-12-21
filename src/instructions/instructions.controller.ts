@@ -26,13 +26,13 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { PermissionGuard } from '../auth/rbac/permission.guard';
-import { PermissionCode } from '../auth/rbac/rbac.constants';
-import { RequirePermission } from '../auth/rbac/require-permission.decorator';
-import { SiteScope, fromParam } from '../auth/rbac/site-scope.decorator';
+import { CoreAuthGuard } from '../auth/guards/core-auth.guard';
+import { PermissionsGuard } from '../auth/access/permissions.guard';
+import { Permission } from '../auth/permissions';
+import { RequirePermissions } from '../auth/access/decorators';
+import { SameCompany, fromParam } from '../auth/access/decorators';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
-import { JwtPayloadWithRefreshToken } from '../auth/types/jwt-payload.type';
+import { AuthUser } from '../auth/types/auth-user.type';
 import { AssignInstructionDto } from './dto/assign-instruction.dto';
 import { CancelInstructionDto } from './dto/cancel-instruction.dto';
 import { CloseInstructionDto } from './dto/close-instruction.dto';
@@ -50,9 +50,9 @@ import { RequestCorrectionsDto } from './dto/request-corrections.dto';
 
 @ApiTags('instructions')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard, PermissionGuard)
-// Permissions are checked at the site of the targeted resource.
-@SiteScope(fromParam('instruction'))
+@UseGuards(CoreAuthGuard, PermissionsGuard)
+// Permissions are checked at the company of the targeted resource.
+@SameCompany(fromParam('instruction'))
 // Livrables come back as their current version, with earlier versions in
 // `history` (see LivrableHistoryInterceptor).
 @UseInterceptors(LivrableHistoryInterceptor)
@@ -60,20 +60,17 @@ import { RequestCorrectionsDto } from './dto/request-corrections.dto';
 export class InstructionsController {
   constructor(private readonly instructionsService: InstructionsService) {}
 
-  // INSTRUCTION_CREATE at the dossier's site, or the effet's supervisor:
+  // INSTRUCTION_CREATE at the dossier's company, or the effet's supervisor:
   // checked in the service.
   @Post()
-  create(
-    @Body() dto: CreateInstructionsDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
-  ) {
+  create(@Body() dto: CreateInstructionsDto, @CurrentUser() user: AuthUser) {
     return this.instructionsService.create(dto, user.sub);
   }
 
   @Get()
   findAll(
     @Query() query: FindInstructionsQueryDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.findAll(query, user.sub);
   }
@@ -84,18 +81,18 @@ export class InstructionsController {
   @Get('taches')
   findMyTasks(
     @Query() query: FindMyTasksQueryDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.findMyTasks(query, user.sub);
   }
 
   // Instructions in progress per agent, with their capacity. Declared
-  // before ':id'. Scoped in the service to the sites where the caller may
+  // before ':id'. Scoped in the service to the companies where the caller may
   // assign tasks.
   @Get('workload')
   workload(
     @Query() query: FindWorkloadQueryDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.workload(query, user.sub);
   }
@@ -103,10 +100,11 @@ export class InstructionsController {
   @Get(':id')
   async findOne(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     await this.instructionsService.assertVisible(id, user.sub);
-    return this.instructionsService.findOne(id);
+    // With `actions`: what the signed-in person may do on it (and on each livrable).
+    return this.instructionsService.findOneWithActions(id, user.sub);
   }
 
   // Notifies its executants again — its superviseur, its creator or a
@@ -114,13 +112,13 @@ export class InstructionsController {
   @Post(':id/remind')
   remind(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.remind(id, user.sub);
   }
 
   @Patch(':id')
-  @RequirePermission(PermissionCode.InstructionUpdate)
+  @RequirePermissions(Permission.INSTRUCTION_UPDATE)
   update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateInstructionDto,
@@ -133,7 +131,7 @@ export class InstructionsController {
   setAgentDueDate(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SetAgentDueDateDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.setAgentDueDate(
       id,
@@ -142,13 +140,13 @@ export class InstructionsController {
     );
   }
 
-  // INSTRUCTION_ASSIGN at the task's site, or the supervisor of its effet:
+  // INSTRUCTION_ASSIGN at the task's company, or the supervisor of its effet:
   // checked in the service.
   @Post(':id/assign')
   assign(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: AssignInstructionDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.assign(id, dto, user.sub);
   }
@@ -158,7 +156,7 @@ export class InstructionsController {
   @Patch(':id/souscrire')
   subscribe(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.subscribe(id, user.sub);
   }
@@ -168,7 +166,7 @@ export class InstructionsController {
   declineSubscription(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: DeclineSubscriptionDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.declineSubscription(id, dto, user.sub);
   }
@@ -182,7 +180,7 @@ export class InstructionsController {
   })
   accept(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.subscribe(id, user);
   }
@@ -195,7 +193,7 @@ export class InstructionsController {
   refuse(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: RefuseInstructionDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.declineSubscription(id, { motif: dto.motif }, user);
   }
@@ -212,7 +210,7 @@ export class InstructionsController {
   })
   approveLivrables(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.approveLivrables(id, user.sub);
   }
@@ -226,7 +224,7 @@ export class InstructionsController {
   approveSelectedLivrables(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: ApproveSelectedLivrablesDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.approveSelectedLivrables(
       id,
@@ -245,7 +243,7 @@ export class InstructionsController {
   requestCorrections(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: RequestCorrectionsDto,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.requestCorrections(id, dto, user.sub);
   }
@@ -253,7 +251,7 @@ export class InstructionsController {
   @Get(':id/historique')
   async historique(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
     @Query('skip') skip?: string,
     @Query('take') take?: string,
   ) {
@@ -266,7 +264,7 @@ export class InstructionsController {
   }
 
   @Patch(':id/close')
-  @RequirePermission(PermissionCode.InstructionClose)
+  @RequirePermissions(Permission.INSTRUCTION_CLOSE)
   close(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: CloseInstructionDto,
@@ -275,7 +273,7 @@ export class InstructionsController {
   }
 
   @Patch(':id/cancel')
-  @RequirePermission(PermissionCode.InstructionCancel)
+  @RequirePermissions(Permission.INSTRUCTION_CANCEL)
   cancel(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: CancelInstructionDto,
@@ -323,7 +321,7 @@ export class InstructionsController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: DeposerLivrablesDto,
     @UploadedFiles() files: Array<Express.Multer.File>,
-    @CurrentUser() user: JwtPayloadWithRefreshToken,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.instructionsService.deposerLivrables(
       id,

@@ -6,11 +6,25 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { ActivityService } from '../../activity/activity.service';
-import { RbacService } from '../../auth/rbac/rbac.service';
+import { AccessService } from '../../auth/access/access.service';
 import { DatabaseService } from '../../database/database.service';
 import { NotificationsService } from '../../notifications/notifications.service';
+import { ClsServiceManager } from 'nestjs-cls';
+import { WorkflowService } from '../../workflow/workflow.service';
 import { ProjectService } from './project.service';
-import { withScopeChecks } from '../../auth/rbac/rbac.testing-spec';
+import { accessMock, AccessMock } from '../access-mock.testing-spec';
+
+// Runs as a signed-in person holding `permissions` (the workflow engine checks them).
+const asPerson = <T>(
+  fn: () => Promise<T>,
+  permissions = ['project.update', 'project.archive'],
+) => {
+  const cls = ClsServiceManager.getClsService();
+  return cls.run(() => {
+    cls.set('permissions', permissions);
+    return fn();
+  });
+};
 
 describe('ProjectService', () => {
   let service: ProjectService;
@@ -24,15 +38,16 @@ describe('ProjectService', () => {
     analysisSheet: Record<string, jest.Mock>;
     courrier: Record<string, jest.Mock>;
     instruction: Record<string, jest.Mock>;
+    statusHistory: { create: jest.Mock };
     $transaction: jest.Mock;
   };
-  let rbac: { hasGlobalPermission: jest.Mock; managedSites: jest.Mock };
+  let access: AccessMock;
 
   const project = (over: Record<string, unknown> = {}) => ({
     id: 'p-1',
     status: 'ACTIVE',
     responsibleId: 'u-resp',
-    siteId: 's-1',
+    companyId: 's-1',
     maitreOuvrageId: null,
     startDate: null,
     endDate: null,
@@ -51,6 +66,7 @@ describe('ProjectService', () => {
         create: jest.fn().mockResolvedValue({ id: 'p-new' }),
         findUnique: jest.fn().mockResolvedValue(project()),
         update: jest.fn().mockResolvedValue({ id: 'p-1' }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         count: jest.fn().mockResolvedValue(1),
       },
       correspondent: {
@@ -65,49 +81,50 @@ describe('ProjectService', () => {
       },
       user: {
         findMany: jest.fn().mockResolvedValue([]),
-        findUnique: jest.fn().mockResolvedValue({ siteId: 's-1' }),
+        findUnique: jest.fn().mockResolvedValue({ companyId: 's-1' }),
       },
       contract: {
         count: jest.fn().mockResolvedValue(0),
-        updateMany: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       dossier: {
         count: jest.fn().mockResolvedValue(0),
         findMany: jest.fn().mockResolvedValue([]),
         update: jest.fn(),
-        updateMany: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       courrier: {
         count: jest.fn().mockResolvedValue(0),
         findMany: jest.fn().mockResolvedValue([]),
-        updateMany: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       instruction: {
         count: jest.fn().mockResolvedValue(0),
         findFirst: jest.fn().mockResolvedValue(null),
         findMany: jest.fn().mockResolvedValue([]),
-        updateMany: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       analysisSheet: {
         findMany: jest.fn().mockResolvedValue([]),
-        updateMany: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
+      statusHistory: { create: jest.fn() },
       $transaction: jest.fn((work: unknown) =>
         typeof work === 'function'
           ? (work as (tx: unknown) => unknown)(database)
           : Promise.all(work as unknown[]),
       ),
     };
-    rbac = {
-      hasGlobalPermission: jest.fn().mockResolvedValue(false),
-      managedSites: jest.fn().mockResolvedValue('ALL'),
-    };
+    // Every permission, in their company s-1.
+    access = accessMock();
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         ProjectService,
+        WorkflowService,
         { provide: DatabaseService, useValue: database },
-        { provide: RbacService, useValue: withScopeChecks(rbac) },
+        { provide: AccessService, useValue: access },
         {
           provide: NotificationsService,
           useValue: { notifyAccessChanged: jest.fn() },
@@ -134,7 +151,7 @@ describe('ProjectService', () => {
           id: 'p-1',
           AND: [
             {
-              siteId: 's-1',
+              companyId: 's-1',
               OR: [
                 { accesses: { none: {} } },
                 { responsibleId: 'u-1' },
@@ -146,19 +163,23 @@ describe('ProjectService', () => {
       });
     });
 
-    it('does not filter for a platform administrator', async () => {
-      rbac.hasGlobalPermission.mockResolvedValue(true);
+    it('shows nothing to someone without a company', async () => {
+      access.state.companyId = null;
       database.project.count.mockResolvedValue(0);
 
       await expect(service.findOneFor('p-1', 'admin')).rejects.toBeInstanceOf(
         NotFoundException,
       );
       expect(database.project.count).toHaveBeenCalledWith({
-        where: { id: 'p-1', AND: [{}] },
+        where: {
+          id: 'p-1',
+          AND: [expect.objectContaining({ companyId: { in: [] } })],
+        },
       });
     });
 
     it('only the responsible or an administrator changes the list', async () => {
+      access.state.permissions = ['project.read'];
       await expect(
         service.setAccess('p-1', ['u-2'], 'u-1'),
       ).rejects.toBeInstanceOf(ForbiddenException);
@@ -196,117 +217,49 @@ describe('ProjectService', () => {
     });
   });
 
-  describe('archiving', () => {
-    it('keeps the reason when archiving a closed project', async () => {
-      database.project.findUnique.mockResolvedValue(
-        project({ status: 'CLOSED' }),
+  // Projects come from the CREAPP core (2026-11-23): their status changes there, the
+  // consequences on the contents are tested in src/core/project-sync.spec.ts.
+  describe('copies of the core', () => {
+    it("offers only Diffusion's settings of the project on its page", async () => {
+      const page = await asPerson(
+        () => service.findOneFor('p-1', 'u-1'),
+        ['project.update'],
       );
-
-      await service.update(
-        'p-1',
-        { status: 'ARCHIVED', reason: 'Terminé' },
-        'u-admin',
-      );
-
-      expect(updatedData()).toMatchObject({
-        status: 'ARCHIVED',
-        archiveReason: 'Terminé',
-      });
+      expect(page.actions).toEqual([{ action: 'edit', enabled: true }]);
     });
 
-    it('clears the reason when unarchiving', async () => {
-      database.project.findUnique.mockResolvedValue(
-        project({ status: 'ARCHIVED' }),
+    it('offers nothing to someone without project.update', async () => {
+      access.state.permissions = ['project.read'];
+      const page = await asPerson(
+        () => service.findOneFor('p-1', 'u-1'),
+        ['project.read'],
       );
-
-      await service.update('p-1', { status: 'CLOSED' }, 'u-admin');
-
-      expect(updatedData()).toMatchObject({
-        status: 'CLOSED',
-        archivedAt: null,
-        archiveReason: null,
-      });
+      expect(page.actions).toEqual([]);
     });
 
-    it('closes what the project holds, keeping what each task was', async () => {
-      database.instruction.findMany.mockResolvedValue([
-        { id: 'i-1', status: 'EN_COURS' },
-      ]);
+    it("writes only Diffusion's own fields", async () => {
+      await service.update('p-1', { mode: 'Marché public' }, 'u-admin');
 
-      await service.update('p-1', { status: 'CLOSED' }, 'u-admin');
-
-      expect(database.instruction.updateMany).toHaveBeenCalledWith({
-        where: { id: { in: ['i-1'] } },
-        data: expect.objectContaining({
-          status: 'ANNULEE',
-          statusBeforeProjectClosure: 'EN_COURS',
-        }),
+      expect(updatedData()).toEqual({
+        mode: 'Marché public',
+        maitreOuvrageId: undefined,
       });
-      expect(database.dossier.updateMany).toHaveBeenCalledWith(
+      expect(database.project.updateMany).not.toHaveBeenCalled();
+      expect(database.statusHistory.create).not.toHaveBeenCalled();
+    });
+
+    it('lists several statuses at once (the pickers: ACTIVE,SUSPENDED)', async () => {
+      database.project.findMany = jest.fn().mockResolvedValue([]);
+      database.project.groupBy = jest.fn().mockResolvedValue([]);
+      await service.findAll({ statuses: 'ACTIVE,SUSPENDED,BOGUS' }, 'u-1');
+
+      expect(database.project.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({ status: 'CLOSED' }),
+          where: expect.objectContaining({
+            status: { in: ['ACTIVE', 'SUSPENDED'] },
+          }),
         }),
       );
-    });
-
-    it('gives a task back its status on reopening', async () => {
-      database.project.findUnique.mockResolvedValue(
-        project({ status: 'CLOSED', closedAt: new Date() }),
-      );
-      database.instruction.findMany.mockResolvedValue([
-        {
-          id: 'i-1',
-          status: 'ANNULEE',
-          statusBeforeProjectClosure: 'EN_COURS',
-        },
-      ]);
-
-      await service.update('p-1', { status: 'ACTIVE' }, 'u-admin');
-
-      expect(database.instruction.updateMany).toHaveBeenCalledWith({
-        where: { id: { in: ['i-1'] } },
-        data: {
-          status: 'EN_COURS',
-          cancellationReason: null,
-          statusBeforeProjectClosure: null,
-        },
-      });
-    });
-
-    it('archives its contracts and fiches with it', async () => {
-      database.project.findUnique.mockResolvedValue(
-        project({ status: 'CLOSED' }),
-      );
-      database.analysisSheet.findMany.mockResolvedValue([
-        { id: 'a-1', status: 'SIGNEE' },
-      ]);
-
-      await service.update('p-1', { status: 'ARCHIVED' }, 'u-admin');
-
-      expect(database.contract.updateMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({ status: 'ARCHIVED' }),
-        }),
-      );
-      expect(database.analysisSheet.updateMany).toHaveBeenCalledWith({
-        where: { id: { in: ['a-1'] } },
-        data: expect.objectContaining({
-          status: 'ARCHIVEE',
-          archivedFromStatus: 'SIGNEE',
-        }),
-      });
-    });
-
-    it('refuses a reason without archiving', async () => {
-      await expect(
-        service.update('p-1', { reason: 'Pourquoi pas' }, 'u-admin'),
-      ).rejects.toBeInstanceOf(BadRequestException);
-    });
-
-    it('refuses to skip a step', async () => {
-      await expect(
-        service.update('p-1', { status: 'ARCHIVED' }, 'u-admin'),
-      ).rejects.toBeInstanceOf(BadRequestException);
     });
   });
 
@@ -350,7 +303,12 @@ describe('ProjectService', () => {
   describe("maître d'ouvrage by name", () => {
     it('reuses the correspondent with that name', async () => {
       database.correspondent.findMany.mockResolvedValue([
-        { id: 'c-1', name: 'Port Autonome', status: 'ACTIVE', siteId: 's-1' },
+        {
+          id: 'c-1',
+          name: 'Port Autonome',
+          status: 'ACTIVE',
+          companyId: 's-1',
+        },
       ]);
 
       await service.update(
@@ -363,7 +321,7 @@ describe('ProjectService', () => {
       expect(updatedData().maitreOuvrageId).toBe('c-1');
     });
 
-    it("creates it on the project's site when there is none", async () => {
+    it("creates it on the project's company when there is none", async () => {
       await service.update(
         'p-1',
         { maitreOuvrageName: 'Mairie de Kribi' },
@@ -374,7 +332,7 @@ describe('ProjectService', () => {
         expect.objectContaining({
           data: expect.objectContaining({
             name: 'Mairie de Kribi',
-            siteId: 's-1',
+            companyId: 's-1',
           }),
         }),
       );

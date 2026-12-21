@@ -5,6 +5,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import {
   ContractStatus,
   CourrierDirection,
@@ -15,7 +16,7 @@ import {
   Prisma,
   UserStatus,
   ValidationDecision,
-} from '../../../generated/prisma/client';
+} from '../../generated/prisma/client';
 import { SetAccessDto } from '../../common/dto/access.dto';
 import { SetOwnerDto } from '../../common/dto/set-owner.dto';
 import { createWithUniqueReference } from '../../common/utils/generate-reference';
@@ -28,9 +29,9 @@ import { assertCorrespondentActive } from '../../common/utils/referential-guards
 import { addDelay } from '../../common/utils/business-days';
 import { SettingsService } from '../../administration/settings/settings.service';
 import {
-  assertCanalOfSite,
-  assertProjectOfSite,
-} from '../../common/utils/site-referentials';
+  assertCanalOfCompany,
+  assertProjectOfCompany,
+} from '../../common/utils/company-referentials';
 import { DatabaseService } from '../../database/database.service';
 import { DEFAULT_TAKE } from '../../common/dto/pagination.query.dto';
 import { awaitingValidationBy } from '../../common/utils/courrier-validation';
@@ -54,10 +55,10 @@ import { CloseMailDto } from './dto/close-mail.dto';
 import { DischargeMailDto } from './dto/discharge-mail.dto';
 import { SendMailDto } from './dto/send-mail.dto';
 import { SignMailDto } from './dto/sign-mail.dto';
-import { RbacService } from '../../auth/rbac/rbac.service';
-import { PermissionCode } from '../../auth/rbac/rbac.constants';
+import { AccessService } from '../../auth/access/access.service';
+import { Permission } from '../../auth/permissions';
 import { NotificationsService } from '../../notifications/notifications.service';
-import { courrierOfSite } from '../../common/utils/site-where';
+import { courrierOfCompany } from '../../common/utils/company-where';
 import { CreateMailDto } from './dto/create-mail.dto';
 import { CreateOutgoingMailDto } from './dto/create-outgoing-mail.dto';
 import { StorageService } from '../../storage/storage.service';
@@ -66,6 +67,20 @@ import { UpdateMailDto } from './dto/update-mail.dto';
 import { AssignSupervisorDto } from './dto/assign-supervisor.dto';
 import { DispatchMailDto } from './dto/dispatch-mail.dto';
 import { ActivityService } from '../../activity/activity.service';
+import { can } from '../../auth/access/permission-checks';
+import { WorkflowService } from '../../workflow/workflow.service';
+import {
+  ActionBlock,
+  ActionBlockReason,
+  ActionState,
+  ActionStates,
+  blocked,
+  needsPermission,
+  needsStatus,
+  needsStatusIn,
+} from '../../workflow/action-states';
+import { INSTRUCTION_STATES } from '../../instructions/instruction.states';
+import { CourrierEvent, courrierStates } from './courrier.states';
 
 const mailInclude = {
   correspondent: true,
@@ -76,8 +91,8 @@ const mailInclude = {
   proposedBy: { select: { id: true, name: true, email: true } },
   dispatchValidatedBy: { select: { id: true, name: true, email: true } },
   // Who wrote it and who approved it, readable by whoever sees the effet.
-  // Its registrant's site is the effet's site until it has a dossier.
-  createdBy: { select: { id: true, name: true, siteId: true } },
+  // Its registrant's company is the effet's company until it has a dossier.
+  createdBy: { select: { id: true, name: true, companyId: true } },
   approvedBy: { select: { id: true, name: true } },
   // An entrant handed over / a sortant sent; a sortant's signature and
   // discharge, with their scans.
@@ -100,7 +115,7 @@ const mailInclude = {
       number: true,
       title: true,
       priority: true,
-      siteId: true,
+      companyId: true,
       contract: { select: { id: true, reference: true, title: true } },
     },
   },
@@ -183,20 +198,20 @@ export function formatCourrier<T extends Record<string, any>>(courrier: T) {
         : null
       : undefined;
 
-  // The effet's site: its dossier's, else its registrant's (see
-  // siteOfEffet) — the site its supervisor and agents are picked from.
+  // The effet's company: its dossier's, else its registrant's (see
+  // companyOfEffet) — the company its supervisor and agents are picked from.
   const { dossier, createdBy } = courrier as {
-    dossier?: { siteId?: string } | null;
-    createdBy?: { siteId?: string | null } | null;
+    dossier?: { companyId?: string } | null;
+    createdBy?: { companyId?: string | null } | null;
   };
-  const siteId =
+  const companyId =
     dossier !== undefined || createdBy !== undefined
-      ? (dossier?.siteId ?? createdBy?.siteId ?? null)
+      ? (dossier?.companyId ?? createdBy?.companyId ?? null)
       : undefined;
 
   return {
     ...courrier,
-    ...(siteId !== undefined ? { siteId } : {}),
+    ...(companyId !== undefined ? { companyId } : {}),
     // The status unarchive() gives back; same fallback for an effet archived
     // before that was recorded.
     ...(courrier.archivedFromStatus !== undefined
@@ -252,29 +267,8 @@ const EDITABLE_STATUSES: CourrierStatus[] = [
   CourrierStatus.A_CORRIGER,
 ];
 
-// Entrant workflow: statuses before the courrier has been fully treated —
-// cancellable, and the only ones `close()` can be called from.
-const ENTRANT_OPEN_STATUSES: CourrierStatus[] = [
-  CourrierStatus.RECU,
-  CourrierStatus.ENREGISTRE,
-  CourrierStatus.AFFECTE,
-  CourrierStatus.TRANSMIS,
-  CourrierStatus.EN_TRAITEMENT,
-];
-
-// Entrant statuses it can be marked fully treated from: still open, or
-// validated.
-const ENTRANT_CLOSABLE_STATUSES: CourrierStatus[] = [
-  ...ENTRANT_OPEN_STATUSES,
-  CourrierStatus.VALIDE,
-];
-
-// Sortant workflow: statuses before it's been sent — cancellable.
-const SORTANT_OPEN_STATUSES: CourrierStatus[] = [
-  CourrierStatus.BROUILLON,
-  CourrierStatus.EN_ATTENTE_VALIDATION,
-  CourrierStatus.A_CORRIGER,
-];
+// The transitions (who goes from which status to which) are the tables of
+// courrier.states.ts, applied by the workflow engine (owner 2026-11-15).
 
 // A sortant authorized to go out, and the steps after: it has its SOR
 // reference and its PDF. VALIDE -> SIGNE -> ENVOYE -> DECHARGE -> ARCHIVE
@@ -287,39 +281,11 @@ const SORTANT_AUTHORIZED_STATUSES: CourrierStatus[] = [
   CourrierStatus.DECHARGE,
 ];
 
-// What archive() accepts, per direction: an entrant once treated, a
-// sortant once discharged or cancelled.
-const ARCHIVABLE_STATUSES: Record<CourrierDirection, CourrierStatus[]> = {
-  [CourrierDirection.ENTRANT]: [CourrierStatus.CLOTURE],
-  [CourrierDirection.SORTANT]: [CourrierStatus.DECHARGE, CourrierStatus.ANNULE],
-};
-
-// A sortant can be sent once signed.
-const SENDABLE_STATUSES: CourrierStatus[] = [
-  CourrierStatus.SIGNE,
-  CourrierStatus.PRET_A_ENVOYER,
-];
-
 // An instruction still to be done: cancelled when its effet is closed.
 const INSTRUCTION_DONE_STATUSES: InstructionStatus[] = [
   InstructionStatus.TERMINEE,
   InstructionStatus.ANNULEE,
 ];
-
-// Statuses submitForValidation() accepts, per direction: a sortant once
-// drafted, an entrant once handed over for treatment — or either one sent
-// back for corrections.
-const SUBMITTABLE_STATUSES: Record<CourrierDirection, CourrierStatus[]> = {
-  [CourrierDirection.SORTANT]: [
-    CourrierStatus.BROUILLON,
-    CourrierStatus.A_CORRIGER,
-  ],
-  [CourrierDirection.ENTRANT]: [
-    CourrierStatus.TRANSMIS,
-    CourrierStatus.EN_TRAITEMENT,
-    CourrierStatus.A_CORRIGER,
-  ],
-};
 
 // The next bordereau de transmission number: BT-AAAA-NNNNNN, numbered per
 // year by bordereau_sequence, like the outgoing references.
@@ -347,28 +313,51 @@ function toCsv(headers: string[], rows: CsvCell[][]): Buffer {
   return Buffer.from('\uFEFF' + lines.join('\r\n'), 'utf-8');
 }
 
+/** The actions of an effet page (GET /courriers/:id `actions`). */
+export type CourrierAction =
+  | 'edit'
+  | 'delete'
+  | 'transmit'
+  | 'dispatch'
+  | 'validateDispatch'
+  | 'rejectDispatch'
+  | 'assignSupervisor'
+  | 'setOwner'
+  | 'submitForValidation'
+  | 'validate'
+  | 'requestCorrections'
+  | 'sign'
+  | 'send'
+  | 'discharge'
+  | 'close'
+  | 'cancel'
+  | 'archive'
+  | 'unarchive'
+  | 'markReturned';
+
 @Injectable()
 export class MailService {
   constructor(
     private readonly database: DatabaseService,
     private readonly notifications: NotificationsService,
-    private readonly rbac: RbacService,
+    private readonly access: AccessService,
     private readonly storage: StorageService,
     private readonly activity: ActivityService,
     private readonly settings: SettingsService,
+    private readonly workflow: WorkflowService,
   ) {}
 
   /**
-   * A deadline `pick`'s days after `from`, from the settings of `siteId`
-   * (PA·8) — business days when the site counts only those.
+   * A deadline `pick`'s days after `from`, from the settings of `companyId`
+   * (PA·8) — business days when the company counts only those.
    */
   private async defaultDeadline(
-    siteId: string | null,
+    companyId: string | null,
     from: Date,
     pick:
       'defaultTreatmentDays' | 'outgoingReplyDays' | 'dischargeExpectedDays',
   ) {
-    const settings = await this.settings.get(siteId);
+    const settings = await this.settings.get(companyId);
     return addDelay(from, settings[pick], settings.businessDaysOnly);
   }
 
@@ -385,25 +374,28 @@ export class MailService {
     if (dto.dossierId) {
       await assertDossierOpenForActivity(this.database, dto.dossierId);
     } else {
-      await this.assertRegistrantHasSite(createdById);
+      await this.assertRegistrantHasCompany(createdById);
     }
-    const siteId = await this.siteOfEffet(dto.dossierId ?? null, createdById);
+    const companyId = await this.companyOfEffet(
+      dto.dossierId ?? null,
+      createdById,
+    );
     if (dto.correspondentId) {
       await assertCorrespondentActive(
         this.database,
         dto.correspondentId,
-        siteId,
+        companyId,
       );
     }
     if (dto.canalId) {
-      await assertCanalOfSite(this.database, dto.canalId, siteId);
+      await assertCanalOfCompany(this.database, dto.canalId, companyId);
     }
     if (dto.respondsToId) {
       await this.assertRespondsToValid(dto.respondsToId);
     }
     const typeId = await this.checkEffetFields(dto, {
       direction: dto.direction,
-      siteId,
+      companyId,
     });
     const {
       receivedAt,
@@ -421,59 +413,54 @@ export class MailService {
       : dto.direction === CourrierDirection.ENTRANT
         ? new Date()
         : undefined;
-    // Its deadline: the one given, else its site's default delay.
+    // Its deadline: the one given, else its company's default delay.
     const deadline = dueDate
       ? new Date(dueDate)
       : dto.direction === CourrierDirection.ENTRANT
         ? await this.defaultDeadline(
-            siteId,
+            companyId,
             received ?? new Date(),
             'defaultTreatmentDays',
           )
-        : await this.defaultDeadline(siteId, new Date(), 'outgoingReplyDays');
-    // Upload files to object storage before writing anything to the DB.
-    // If an upload fails here, no courrier record exists yet — no duplicate.
-    // (Uploads that succeed before a later failure leave orphaned S3 objects,
-    // which is acceptable and unavoidable without a two-phase protocol.)
-    type PendingDocument = {
-      originalName: string;
-      name: string;
-      storageKey: string;
-      mimeType: string;
-      sizeBytes: number;
-    };
-    const pendingDocuments: PendingDocument[] = [];
-    if (files && files.length > 0) {
-      // We don't have the courrier id yet, so use a stable per-request prefix.
-      // The document records are created inside the transaction below and will
-      // carry the real courrierId once the row exists.
-      const uploadPrefix = `courriers/pending-${Date.now()}`;
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const meta = documentMetas?.[i];
+        : await this.defaultDeadline(
+            companyId,
+            new Date(),
+            'outgoingReplyDays',
+          );
+    // The files are stored first, under the courrier's id chosen here; the
+    // courrier, its documents, its first status and its dossier's progress
+    // are then written in one transaction. Nothing is written when an upload
+    // fails, and the stored files go when the transaction fails.
+    const courrierId = randomUUID();
+    const documents: Prisma.DocumentCreateManyInput[] = [];
+    try {
+      for (const [i, file] of (files ?? []).entries()) {
         const { key } = await this.storage.upload(file.buffer, {
           originalName: file.originalname,
           contentType: file.mimetype,
-          prefix: uploadPrefix,
+          prefix: `courriers/${courrierId}`,
         });
-        pendingDocuments.push({
+        documents.push({
           originalName: file.originalname,
-          name: meta?.name ?? file.originalname,
+          name: documentMetas?.[i]?.name ?? file.originalname,
           storageKey: key,
           mimeType: file.mimetype,
           sizeBytes: file.size,
+          courrierId,
+          uploadedById: createdById,
         });
       }
+    } catch (error) {
+      await this.deleteStoredFiles(documents);
+      throw error;
     }
 
-    // Single transaction: courrier row + document rows + dossier status.
-    // A failure anywhere rolls back the entire DB write; the courrier is
-    // never left without its documents, and a retry won't create a duplicate.
     const courrier = await createWithUniqueReference('M', (number) =>
       this.database.$transaction(async (tx) => {
         const created = await tx.courrier.create({
           data: {
             ...data,
+            id: courrierId,
             // A sortant's reference is given by its type's model, never typed.
             ...(dto.direction === CourrierDirection.SORTANT
               ? { reference: undefined }
@@ -491,24 +478,24 @@ export class MailService {
           },
           include: mailInclude,
         });
-
-        for (const doc of pendingDocuments) {
-          await tx.document.create({
-            data: {
-              ...doc,
-              courrierId: created.id,
-              uploadedById: createdById,
-            },
-          });
+        await this.workflow.record(tx, {
+          table: courrierStates(created.direction),
+          entityId: created.id,
+          toStatus: created.status,
+          companyId,
+        });
+        if (documents.length) {
+          await tx.document.createMany({ data: documents });
         }
-
         if (dto.dossierId) {
           await markDossierInProgress(tx, dto.dossierId);
         }
-
         return created;
       }),
-    );
+    ).catch(async (error: unknown) => {
+      await this.deleteStoredFiles(documents);
+      throw error;
+    });
 
     if (transmit) {
       return this.transmit(courrier.id, createdById);
@@ -519,7 +506,7 @@ export class MailService {
       await this.notifyRegistered(courrier, createdById);
     }
 
-    if (pendingDocuments.length > 0) {
+    if (documents.length) {
       return this.findOne(courrier.id);
     }
 
@@ -530,15 +517,15 @@ export class MailService {
   // number, not yet attached to a dossier. Everything else, dossier
   // included, is completed through update() before submitForVerification().
   async createOutgoingDraft(dto: CreateOutgoingMailDto, createdById: string) {
-    const siteId = await this.siteOfEffet(null, createdById);
+    const companyId = await this.companyOfEffet(null, createdById);
     const typeId = await this.checkEffetFields(
       { typeId: dto.typeId },
-      { direction: CourrierDirection.SORTANT, siteId },
+      { direction: CourrierDirection.SORTANT, companyId },
     );
     const now = new Date();
-    // To be sent within its site's reply delay (PA·8).
+    // To be sent within its company's reply delay (PA·8).
     const dueDate = await this.defaultDeadline(
-      siteId,
+      companyId,
       now,
       'outgoingReplyDays',
     );
@@ -555,6 +542,12 @@ export class MailService {
             dueDate,
           },
           select: { id: true },
+        });
+        await this.workflow.record(tx, {
+          table: courrierStates(CourrierDirection.SORTANT),
+          entityId: id,
+          toStatus: CourrierStatus.BROUILLON,
+          companyId,
         });
         // Its reference at once, to be written on the document. A model
         // needing a project or a dossier waits for them: it is given at
@@ -580,14 +573,20 @@ export class MailService {
   }
 
   async findAll(query: FindMailsQueryDto, userId: string) {
-    const sites = await this.readableSites(userId);
-    const siteId = await this.siteScope(userId, query.siteId);
+    const companyId = await this.companyScope(userId, query.companyId);
+    const visibleIn = async (direction: CourrierDirection) =>
+      visibleMailsWhere(
+        direction,
+        userId,
+        await this.readableCompanies(userId, direction),
+        companyId,
+      );
     const visible: Prisma.CourrierWhereInput = query.direction
-      ? visibleMailsWhere(query.direction, userId, sites, siteId)
+      ? await visibleIn(query.direction)
       : {
           OR: [
-            visibleMailsWhere(CourrierDirection.ENTRANT, userId, sites, siteId),
-            visibleMailsWhere(CourrierDirection.SORTANT, userId, sites, siteId),
+            await visibleIn(CourrierDirection.ENTRANT),
+            await visibleIn(CourrierDirection.SORTANT),
           ],
         };
     const where: Prisma.CourrierWhereInput = {
@@ -636,8 +635,8 @@ export class MailService {
     const visible = visibleMailsWhere(
       CourrierDirection.ENTRANT,
       userId,
-      await this.readableSites(userId),
-      await this.siteScope(userId, query.siteId),
+      await this.readableCompanies(userId, CourrierDirection.ENTRANT),
+      await this.companyScope(userId, query.companyId),
     );
     const where = incomingWhere(query, visible);
 
@@ -810,8 +809,8 @@ export class MailService {
     const visible = visibleMailsWhere(
       CourrierDirection.SORTANT,
       userId,
-      await this.readableSites(userId),
-      await this.siteScope(userId, query.siteId),
+      await this.readableCompanies(userId, CourrierDirection.SORTANT),
+      await this.companyScope(userId, query.companyId),
     );
     const where: Prisma.CourrierWhereInput = {
       ...visible,
@@ -872,12 +871,179 @@ export class MailService {
 
   // GET /courriers/:id: the effet with who must approve it.
   // The effet page: only an effet the caller would see in their lists
-  // (their sites', a dossier open to them, or entrusted to them) — else
+  // (their companies', a dossier open to them, or entrusted to them) — else
   // 404, as if it didn't exist.
-  async findOneDetailed(id: string, userId?: string) {
-    if (userId) await this.assertVisible(id, userId);
+  // With what the caller may do on it (its actions).
+  async findOneDetailed(id: string, userId: string) {
+    await this.assertVisible(id, userId);
     const [courrier] = await this.withApprovers([await this.findOne(id)]);
-    return courrier;
+    return { ...courrier, actions: await this.actionsFor(courrier, userId) };
+  }
+
+  /**
+   * What the person may do on the effet page (EXPENZO ActionStates): every action their
+   * permissions or designations could ever open, enabled, or disabled with the first reason
+   * it is blocked now; an action they can never take is left out (owner standard). The
+   * checks are the routes' own (canDispatch, validatorOf, assertMayEdit, assertMayConclude…).
+   */
+  async actionsFor(
+    courrier: Awaited<ReturnType<MailService['findOne']>>,
+    userId: string,
+  ): Promise<ActionState<CourrierAction>[]> {
+    const table = courrierStates(courrier.direction);
+    const { status } = courrier;
+    const sortant = courrier.direction === CourrierDirection.SORTANT;
+    const actions = new ActionStates<CourrierAction>();
+    const onStatus = (event: CourrierEvent) =>
+      needsStatus(table, status, event);
+
+    const companyResponsible = await this.companyResponsibleOf(courrier);
+    const isCompanyAdmin = await this.hasPermissionAtCourrierCompany(
+      userId,
+      Permission.ROLE_ASSIGN,
+      courrier,
+    );
+    const mayEdit = await this.mayEdit(courrier, userId);
+    const editable = needsStatusIn(status, EDITABLE_STATUSES);
+    actions.addIf(mayEdit, 'edit', editable);
+    actions.addIf(mayEdit, 'delete', editable);
+
+    if (!sortant) {
+      actions.addIf(
+        can(Permission.INCOMING_READ) || can(Permission.OUTGOING_READ),
+        'transmit',
+        onStatus('TRANSMIT'),
+        !(courrier.dossierId ?? courrier.contractId) &&
+          blocked(ActionBlockReason.PREREQUISITE_MISSING, {
+            missing: 'DISPATCH',
+          }),
+      );
+      const dispatcher = await this.canDispatch(userId, courrier);
+      const reassignable = (
+        [
+          CourrierStatus.EN_ATTENTE_TRANSMISSION,
+          CourrierStatus.AFFECTE,
+          CourrierStatus.TRANSMIS,
+        ] as CourrierStatus[]
+      ).includes(status);
+      actions.addIf(
+        can(Permission.INCOMING_READ),
+        'dispatch',
+        ...(reassignable
+          ? [
+              !dispatcher &&
+                blocked(ActionBlockReason.NO_PERMISSION, {
+                  permission: Permission.INCOMING_DISPATCH,
+                }),
+              courrier.instructionsProgress.total > 0 &&
+                blocked(ActionBlockReason.INSTRUCTIONS_OPEN),
+            ]
+          : [onStatus(dispatcher ? 'DISPATCH' : 'PROPOSE_DISPATCH')]),
+      );
+      const dispatchValidator = await this.canValidateDispatch(
+        userId,
+        courrier,
+      );
+      const noProposal: ActionBlock | false =
+        !courrier.proposedProjectId &&
+        blocked(ActionBlockReason.NOTHING_TO_DECIDE);
+      actions.addIf(
+        dispatchValidator || can(Permission.INCOMING_DISPATCH_VALIDATE),
+        'validateDispatch',
+        onStatus('VALIDATE_DISPATCH'),
+        noProposal,
+        !dispatchValidator &&
+          blocked(ActionBlockReason.NO_PERMISSION, {
+            permission: Permission.INCOMING_DISPATCH_VALIDATE,
+          }),
+      );
+      actions.addIf(
+        can(Permission.INCOMING_DISPATCH_VALIDATE),
+        'rejectDispatch',
+        onStatus('REJECT_DISPATCH'),
+        noProposal,
+        !dispatchValidator &&
+          blocked(ActionBlockReason.NO_PERMISSION, {
+            permission: Permission.INCOMING_DISPATCH_VALIDATE,
+          }),
+      );
+    }
+
+    // Supervisor and person in charge: no status condition today.
+    actions.addIf(
+      courrier.ownerId === userId ||
+        companyResponsible === userId ||
+        isCompanyAdmin,
+      'assignSupervisor',
+    );
+    actions.addIf(
+      courrier.createdById === userId ||
+        (!!courrier.dossierId && companyResponsible === userId) ||
+        isCompanyAdmin,
+      'setOwner',
+    );
+
+    // Validation: submitted by holders of outgoing.update, decided by its validator alone.
+    const validatorId = await this.validatorOf(courrier);
+    actions.addIf(
+      can(Permission.OUTGOING_UPDATE),
+      'submitForValidation',
+      onStatus('SUBMIT_FOR_VALIDATION'),
+      !validatorId &&
+        blocked(ActionBlockReason.PREREQUISITE_MISSING, {
+          missing: 'VALIDATOR',
+        }),
+    );
+    const isValidator = validatorId === userId;
+    actions.addIf(isValidator, 'validate', onStatus('VALIDATE'));
+    actions.addIf(
+      isValidator,
+      'requestCorrections',
+      onStatus('REQUEST_CORRECTIONS'),
+    );
+
+    if (sortant) {
+      actions.addIf(can(Permission.OUTGOING_SEND), 'sign', onStatus('SIGN'));
+      actions.addIf(can(Permission.OUTGOING_SEND), 'send', onStatus('SEND'));
+      // Whoever sees it (assertVisible only).
+      actions.add('discharge', onStatus('DISCHARGE'));
+    } else {
+      // The décharge handed at reception: once registered, no status change.
+      actions.add(
+        'discharge',
+        status === CourrierStatus.RECU &&
+          blocked(ActionBlockReason.WRONG_STATUS, { status }),
+      );
+      const mayClose = await this.mayConclude(
+        courrier,
+        userId,
+        Permission.INCOMING_CLOSE,
+      );
+      actions.addIf(
+        mayClose,
+        'close',
+        needsPermission(Permission.INCOMING_READ),
+        onStatus('CLOSE'),
+      );
+    }
+    actions.addIf(mayEdit, 'cancel', onStatus('CANCEL'));
+    const mayArchive = await this.mayConclude(
+      courrier,
+      userId,
+      sortant ? Permission.OUTGOING_ARCHIVE : Permission.INCOMING_ARCHIVE,
+    );
+    actions.addIf(mayArchive, 'archive', onStatus('ARCHIVE'));
+    actions.addIf(mayArchive, 'unarchive', onStatus('UNARCHIVE'));
+    if (!sortant) {
+      // A physical effet expected back, until its return is recorded (once).
+      actions.addIf(
+        can(Permission.INCOMING_CREATE) &&
+          !!courrier.returnExpected &&
+          !courrier.returnedAt,
+        'markReturned',
+      );
+    }
+    return actions.all;
   }
 
   async findOne(id: string) {
@@ -914,19 +1080,19 @@ export class MailService {
       assertTransmittable(
         courrier.direction,
         dto.dossierId ?? courrier.dossierId,
-        courrier.status,
       );
+      this.assertAllowed(courrier, 'TRANSMIT');
     }
     const dossierChanged =
       dto.dossierId !== undefined && dto.dossierId !== courrier.dossierId;
     if (dossierChanged) {
       await assertDossierOpenForActivity(this.database, dto.dossierId!);
     }
-    const siteId = await this.siteOfEffet(
+    const companyId = await this.companyOfEffet(
       dto.dossierId ?? courrier.dossierId,
       courrier.createdById,
     );
-    // Its canal and correspondent stay those of its site — checked when
+    // Its canal and correspondent stay those of its company — checked when
     // they change, or when it moves to another dossier.
     const correspondentId =
       dto.correspondentId !== undefined
@@ -936,11 +1102,15 @@ export class MailService {
       correspondentId &&
       (correspondentId !== courrier.correspondentId || dossierChanged)
     ) {
-      await assertCorrespondentActive(this.database, correspondentId, siteId);
+      await assertCorrespondentActive(
+        this.database,
+        correspondentId,
+        companyId,
+      );
     }
     const canalId = dto.canalId !== undefined ? dto.canalId : courrier.canalId;
     if (canalId && (canalId !== courrier.canalId || dossierChanged)) {
-      await assertCanalOfSite(this.database, canalId, siteId);
+      await assertCanalOfCompany(this.database, canalId, companyId);
     }
     if (dto.respondsToId && dto.respondsToId !== courrier.respondsToId) {
       await this.assertRespondsToValid(dto.respondsToId, id);
@@ -960,7 +1130,7 @@ export class MailService {
       dto,
       {
         direction: courrier.direction,
-        siteId,
+        companyId,
       },
       courrier,
     );
@@ -1019,12 +1189,13 @@ export class MailService {
   // dossier or contract must be known by then. Its dispatching can't be
   // changed any more. The responsible is told, so nothing waits unnoticed.
   async transmit(id: string, actingUserId: string) {
-    const courrier = await this.requireStatus(id, TRANSMITTABLE_STATUSES);
+    const courrier = await this.findOne(id);
     assertTransmittable(
       courrier.direction,
       courrier.dossierId ?? courrier.contractId,
     );
-    const updated = await this.setStatus(courrier.id, CourrierStatus.TRANSMIS, {
+    this.assertAllowed(courrier, 'TRANSMIT');
+    const updated = await this.setStatus(courrier, 'TRANSMIT', {
       data: { transmittedAt: new Date(), transmittedById: actingUserId },
     });
     await this.notifyTransmitted(courrier, actingUserId);
@@ -1035,17 +1206,11 @@ export class MailService {
   // the designated validator (see validatorOf) settles it: VALIDE, or
   // A_CORRIGER with a motif.
   async submitForValidation(id: string, userId: string) {
-    const courrier = await this.findOne(id);
-    const allowed = SUBMITTABLE_STATUSES[courrier.direction];
-    if (!allowed.includes(courrier.status)) {
-      throw new BadRequestException(
-        `Courrier is ${courrier.status}, expected one of: ${allowed.join(', ')}`,
-      );
-    }
+    const courrier = await this.requireEvent(id, 'SUBMIT_FOR_VALIDATION');
     const validatorId = await this.validatorOf(courrier);
     if (!validatorId) {
       throw new BadRequestException(
-        'Nobody can validate this courrier: neither its dossier nor its site has a responsible — name one first',
+        'Nobody can validate this courrier: neither its dossier nor its company has a responsible — name one first',
       );
     }
     // Its reference, if it did not get one at its creation (a model needing
@@ -1053,13 +1218,11 @@ export class MailService {
     const now = new Date();
     const updated = await this.database.$transaction(async (tx) => {
       const reference = await newOutgoingReference(tx, id, now);
-      return tx.courrier.update({
+      await this.move(tx, courrier, 'SUBMIT_FOR_VALIDATION', {
+        data: { submittedAt: now, ...(reference ? { reference } : {}) },
+      });
+      return tx.courrier.findUniqueOrThrow({
         where: { id },
-        data: {
-          status: CourrierStatus.EN_ATTENTE_VALIDATION,
-          submittedAt: now,
-          ...(reference ? { reference } : {}),
-        },
         include: mailInclude,
       });
     });
@@ -1133,7 +1296,7 @@ export class MailService {
           projectId: true,
           contractId: true,
           responsibleId: true,
-          site: { select: { responsibleId: true } },
+          company: { select: { responsibleId: true } },
         },
       });
       if (!dossier) {
@@ -1145,7 +1308,7 @@ export class MailService {
         );
       }
       designatedResponsibleId =
-        dossier.responsibleId ?? dossier.site.responsibleId ?? null;
+        dossier.responsibleId ?? dossier.company.responsibleId ?? null;
       resolvedDossierId = dto.dossierId;
       resolvedContractId = dossier.contractId ?? null;
     }
@@ -1156,8 +1319,8 @@ export class MailService {
         instructions: { select: { id: true } },
         dossier: {
           select: {
-            siteId: true,
-            site: { select: { responsibleId: true } },
+            companyId: true,
+            company: { select: { responsibleId: true } },
           },
         },
       },
@@ -1166,17 +1329,15 @@ export class MailService {
       throw new NotFoundException(`Courrier ${id} non trouvé`);
     }
 
-    // Only to a project of the effet's site.
-    await assertProjectOfSite(
-      this.database,
-      dto.projectId,
-      await this.siteOfEffet(courrier.dossierId, courrier.createdById),
+    // Only to a project of the effet's company.
+    const companyId = await this.companyOfEffet(
+      courrier.dossierId,
+      courrier.createdById,
     );
+    await assertProjectOfCompany(this.database, dto.projectId, companyId);
     const hasPermission = await this.canDispatch(userId, courrier);
     const status = courrier.status;
 
-    const isInitial =
-      status === CourrierStatus.RECU || status === CourrierStatus.ENREGISTRE;
     // A dispatched effet is transmitted at once (no AFFECTE step any more):
     // its dispatching can still be corrected until a first instruction.
     const isReassignable =
@@ -1184,9 +1345,7 @@ export class MailService {
       status === CourrierStatus.AFFECTE ||
       status === CourrierStatus.TRANSMIS;
 
-    if (isInitial) {
-      // Allowed for users with or without permission
-    } else if (isReassignable) {
+    if (isReassignable) {
       if (!hasPermission) {
         throw new ConflictException(
           "Seul un utilisateur avec la permission de dispatch peut changer l'affectation d'un effet en attente de validation ou déjà transmis",
@@ -1197,38 +1356,43 @@ export class MailService {
           "Impossible de changer l'affectation : une ou plusieurs instructions existent déjà pour cet effet",
         );
       }
-    } else {
-      throw new ConflictException(
-        `Impossible de dispatcher l'effet depuis le statut ${status}`,
-      );
     }
+    // Dispatched at once by whoever may (DISPATCH), else proposed (PROPOSE_DISPATCH);
+    // any other status: 409 INVALID_TRANSITION.
+    const event: CourrierEvent = hasPermission
+      ? 'DISPATCH'
+      : 'PROPOSE_DISPATCH';
+    this.assertAllowed(courrier, event);
+    const target = { ...courrier, companyId };
 
     if (hasPermission) {
       const now = new Date();
-      const updated = await this.database.courrier.update({
-        where: { id },
-        data: {
-          status: CourrierStatus.TRANSMIS,
-          transmittedAt: now,
-          transmittedById: userId,
-          ownerId: designatedResponsibleId,
-          projectId: dto.projectId,
-          contractId: resolvedContractId,
-          dossierId: resolvedDossierId,
-          proposedProjectId: null,
-          proposedContractId: null,
-          proposedDossierId: null,
-          proposedById: userId,
-          proposedAt: now,
-          dispatchValidatedById: userId,
-          dispatchValidatedAt: now,
-        },
-        include: mailInclude,
+      const updated = await this.database.$transaction(async (tx) => {
+        await this.move(tx, target, 'DISPATCH', {
+          data: {
+            transmittedAt: now,
+            transmittedById: userId,
+            ownerId: designatedResponsibleId,
+            projectId: dto.projectId,
+            contractId: resolvedContractId,
+            dossierId: resolvedDossierId,
+            proposedProjectId: null,
+            proposedContractId: null,
+            proposedDossierId: null,
+            proposedById: userId,
+            proposedAt: now,
+            dispatchValidatedById: userId,
+            dispatchValidatedAt: now,
+          },
+        });
+        if (resolvedDossierId) {
+          await markDossierInProgress(tx, resolvedDossierId);
+        }
+        return tx.courrier.findUniqueOrThrow({
+          where: { id },
+          include: mailInclude,
+        });
       });
-
-      if (resolvedDossierId) {
-        await markDossierInProgress(this.database, resolvedDossierId);
-      }
 
       this.recordCourrierEvent(id, 'COURRIER_DISPATCHE', {
         projectId: dto.projectId,
@@ -1236,19 +1400,22 @@ export class MailService {
       await this.notifyTransmitted(updated, userId);
       return formatCourrier(updated);
     } else {
-      const updated = await this.database.courrier.update({
-        where: { id },
-        data: {
-          status: CourrierStatus.EN_ATTENTE_TRANSMISSION,
-          proposedProjectId: dto.projectId,
-          proposedContractId: dto.contractId ?? null,
-          proposedDossierId: dto.dossierId ?? null,
-          proposedById: userId,
-          proposedAt: new Date(),
-          dispatchValidatedById: null,
-          dispatchValidatedAt: null,
-        },
-        include: mailInclude,
+      const updated = await this.database.$transaction(async (tx) => {
+        await this.move(tx, target, 'PROPOSE_DISPATCH', {
+          data: {
+            proposedProjectId: dto.projectId,
+            proposedContractId: dto.contractId ?? null,
+            proposedDossierId: dto.dossierId ?? null,
+            proposedById: userId,
+            proposedAt: new Date(),
+            dispatchValidatedById: null,
+            dispatchValidatedAt: null,
+          },
+        });
+        return tx.courrier.findUniqueOrThrow({
+          where: { id },
+          include: mailInclude,
+        });
       });
 
       this.notify(courrier, await this.dispatchValidatorsOf(courrier), userId, {
@@ -1273,22 +1440,23 @@ export class MailService {
   ) {
     const courrier = await this.database.courrier.findUnique({
       where: { id },
-      include: { dossier: { select: { site: true } } },
+      include: { dossier: { select: { company: true } } },
     });
     if (!courrier) {
       throw new NotFoundException(`Courrier ${id} non trouvé`);
     }
 
     const isOwner = courrier.ownerId === actingUserId;
-    const isSiteAdmin =
-      (await this.siteResponsibleOf(courrier)) === actingUserId;
-    const isAdmin = await this.rbac.hasGlobalPermission(
+    const isCompanyAdmin =
+      (await this.companyResponsibleOf(courrier)) === actingUserId;
+    const isAdmin = await this.hasPermissionAtCourrierCompany(
       actingUserId,
-      PermissionCode.AdminManageUsers,
+      Permission.ROLE_ASSIGN,
+      courrier,
     );
-    if (!isOwner && !isSiteAdmin && !isAdmin) {
+    if (!isOwner && !isCompanyAdmin && !isAdmin) {
       throw new ForbiddenException(
-        'Seul le responsable désigné (destinataire), le responsable du site ou un administrateur peut affecter un superviseur',
+        'Seul le responsable désigné (destinataire), le responsable de la société ou un administrateur peut affecter un superviseur',
       );
     }
 
@@ -1334,9 +1502,7 @@ export class MailService {
    * Reserved to users authorized to validate dispatching. Sets ownerId to the designated responsible of the target.
    */
   async validateDispatch(id: string, userId: string) {
-    const courrier = await this.requireStatus(id, [
-      CourrierStatus.EN_ATTENTE_TRANSMISSION,
-    ]);
+    const courrier = await this.requireEvent(id, 'VALIDATE_DISPATCH');
 
     if (!courrier.proposedProjectId) {
       throw new BadRequestException(
@@ -1373,21 +1539,20 @@ export class MailService {
           select: {
             responsibleId: true,
             contractId: true,
-            site: { select: { responsibleId: true } },
+            company: { select: { responsibleId: true } },
           },
         });
         ownerId =
-          dossier?.responsibleId ?? dossier?.site?.responsibleId ?? null;
+          dossier?.responsibleId ?? dossier?.company?.responsibleId ?? null;
         if (!contractId && dossier?.contractId) {
           contractId = dossier.contractId;
         }
       }
 
       const now = new Date();
-      const { count } = await tx.courrier.updateMany({
-        where: { id, status: CourrierStatus.EN_ATTENTE_TRANSMISSION },
+      // Conditional on EN_ATTENTE_TRANSMISSION: two decisions can't both land.
+      await this.move(tx, courrier, 'VALIDATE_DISPATCH', {
         data: {
-          status: CourrierStatus.TRANSMIS,
           transmittedAt: now,
           transmittedById: userId,
           projectId,
@@ -1401,11 +1566,6 @@ export class MailService {
           dispatchValidatedAt: now,
         },
       });
-      if (count === 0) {
-        throw new ConflictException(
-          'This courrier was decided on meanwhile — refresh and try again',
-        );
-      }
 
       if (dossierId) {
         await markDossierInProgress(tx, dossierId);
@@ -1431,6 +1591,69 @@ export class MailService {
     this.notify(updated, [updated.proposedById], userId, {
       type: 'COURRIER_DISPATCH_VALIDATED',
       message: `Le dispatching proposé pour « ${updated.subject} » est validé.`,
+    });
+    return formatCourrier(updated);
+  }
+
+  /**
+   * « Rejeter le dispatching » (owner 2026-11-15): a proposed dispatching is refused with its
+   * reason, EN_ATTENTE_TRANSMISSION -> RECU. The proposal is cleared (the effet is back at the
+   * reception, to be dispatched again); who proposed what stays in the journal, the
+   * Validation (REJETE) and StatusHistory. The proposer is told why.
+   */
+  async rejectDispatch(id: string, reason: string, userId: string) {
+    const courrier = await this.requireEvent(id, 'REJECT_DISPATCH');
+    if (!courrier.proposedProjectId) {
+      throw new BadRequestException(
+        "Cet effet n'a pas de proposition de dispatching en attente.",
+      );
+    }
+    if (!(await this.canValidateDispatch(userId, courrier))) {
+      throw new ForbiddenException(
+        'Seul un utilisateur habilité à valider le dispatching peut effectuer cette action.',
+      );
+    }
+    const proposal = {
+      proposedById: courrier.proposedById,
+      proposedAt: courrier.proposedAt,
+      proposedProjectId: courrier.proposedProjectId,
+      proposedContractId: courrier.proposedContractId,
+      proposedDossierId: courrier.proposedDossierId,
+    };
+    const updated = await this.database.$transaction(async (tx) => {
+      await this.move(tx, courrier, 'REJECT_DISPATCH', {
+        reason,
+        data: {
+          proposedProjectId: null,
+          proposedContractId: null,
+          proposedDossierId: null,
+          proposedById: null,
+          proposedAt: null,
+          dispatchValidatedById: null,
+          dispatchValidatedAt: null,
+        },
+      });
+      await tx.validation.create({
+        data: {
+          courrierId: id,
+          validatorId: userId,
+          decision: ValidationDecision.REJETE,
+          motif: reason,
+        },
+      });
+      return tx.courrier.findUniqueOrThrow({
+        where: { id },
+        include: mailInclude,
+      });
+    });
+    this.recordCourrierEvent(id, 'COURRIER_DISPATCH_REJETE', {
+      reason,
+      ...proposal,
+    });
+    this.notify(courrier, [proposal.proposedById], userId, {
+      type: 'COURRIER_DISPATCH_REJECTED',
+      message: `Le dispatching proposé pour « ${courrier.subject} » est rejeté : ${reason}`,
+      params: { reason },
     });
     return formatCourrier(updated);
   }
@@ -1495,34 +1718,22 @@ export class MailService {
     decision: ValidationDecision,
     motif?: string,
   ) {
-    const courrier = await this.requireStatus(id, [
-      CourrierStatus.EN_ATTENTE_VALIDATION,
-    ]);
+    const approved = decision === ValidationDecision.VALIDE;
+    const event: CourrierEvent = approved ? 'VALIDATE' : 'REQUEST_CORRECTIONS';
+    const courrier = await this.requireEvent(id, event);
     if ((await this.validatorOf(courrier)) !== userId) {
       throw new ForbiddenException(
-        "Only this courrier's validator (its dossier's responsible, or the site's) can decide on it",
+        "Only this courrier's validator (its dossier's responsible, or the company's) can decide on it",
       );
     }
-    const approved = decision === ValidationDecision.VALIDE;
     const updated = await this.database.$transaction(async (tx) => {
-      // Guarded on the status read above, so two concurrent decisions
+      // Conditional on the status read above, so two concurrent decisions
       // can't both land.
       const now = new Date();
-      const { count } = await tx.courrier.updateMany({
-        where: { id, status: CourrierStatus.EN_ATTENTE_VALIDATION },
-        data: approved
-          ? {
-              status: CourrierStatus.VALIDE,
-              approvedAt: now,
-              approvedById: userId,
-            }
-          : { status: CourrierStatus.A_CORRIGER },
+      await this.move(tx, courrier, event, {
+        reason: motif ?? null,
+        data: approved ? { approvedAt: now, approvedById: userId } : {},
       });
-      if (count === 0) {
-        throw new ConflictException(
-          'This courrier was decided on meanwhile — refresh and try again',
-        );
-      }
       // A sortant submitted before references were given at submission
       // gets its own now — rolled back with the rest if anything fails.
       const reference = approved
@@ -1555,6 +1766,7 @@ export class MailService {
         message: approved
           ? `« ${courrier.subject} » est validé : signature à enregistrer.`
           : `« ${courrier.subject} » doit être corrigé : ${motif}`,
+        ...(approved ? {} : { params: { reason: motif ?? '' } }),
       },
     );
     return formatCourrier(updated);
@@ -1565,55 +1777,55 @@ export class MailService {
     courrier: {
       dossierId?: string | null;
       dossier?: {
-        siteId: string;
-        site?: { responsibleId: string | null };
+        companyId: string;
+        company?: { responsibleId: string | null };
       } | null;
       createdById?: string | null;
     },
   ): Promise<boolean> {
     if (
-      await this.rbac.hasGlobalPermission(
+      await this.hasPermissionAtCourrierCompany(
         userId,
-        PermissionCode.AdminManageUsers,
-      )
-    ) {
-      return true;
-    }
-    if (
-      await this.hasPermissionAtCourrierSite(
-        userId,
-        PermissionCode.CourrierDispatch,
+        Permission.ROLE_ASSIGN,
         courrier,
       )
     ) {
       return true;
     }
-    return (await this.siteResponsibleOf(courrier)) === userId;
+    if (
+      await this.hasPermissionAtCourrierCompany(
+        userId,
+        Permission.INCOMING_DISPATCH,
+        courrier,
+      )
+    ) {
+      return true;
+    }
+    return (await this.companyResponsibleOf(courrier)) === userId;
   }
 
-  // The effet's site is its dossier's, else its registrant's (siteOfEffet).
-  // With no site at all, only a global grant counts.
-  private async hasPermissionAtCourrierSite(
+  // The effet's company is its dossier's, else its registrant's (companyOfEffet):
+  // the permission counts there only if it is the person's own company. With no
+  // company at all, no permission counts.
+  private async hasPermissionAtCourrierCompany(
     userId: string,
-    code: PermissionCode,
+    code: Permission,
     courrier: { dossierId?: string | null; createdById?: string | null },
   ) {
-    const siteId = await this.siteOfEffet(
+    const companyId = await this.companyOfEffet(
       courrier.dossierId ?? null,
       courrier.createdById ?? null,
     );
-    return siteId
-      ? this.rbac.hasPermissionAtSite(userId, code, siteId)
-      : this.rbac.hasGlobalPermission(userId, code);
+    return this.access.hasAtCompany(userId, code, companyId);
   }
 
-  // The responsible of the effet's site, if it has one.
+  // The responsible of the effet's company, if it has one.
   /**
    * Closing or archiving an effet (and taking it out of the archives) is
    * for those answering for it: its designated responsible, its supervisor
-   * (a sortant: also its author), its site's responsible, a platform user
-   * administrator — or whoever holds `permission` (COURRIER_CLOSE,
-   * COURRIER_ARCHIVE) at its site. Merely seeing it is not enough: closing
+   * (a sortant: also its author), its company's responsible, an administrator
+   * of its company (role.assign) — or whoever holds `permission`
+   * (incoming.close, incoming.archive / outgoing.archive) in its company. Merely seeing it is not enough: closing
    * an entrant cancels its open tasks.
    */
   private async assertMayConclude(
@@ -1625,51 +1837,62 @@ export class MailService {
       createdById?: string | null;
     },
     userId: string,
-    permission: PermissionCode,
+    permission: Permission,
   ) {
+    if (await this.mayConclude(courrier, userId, permission)) return;
+    throw new ForbiddenException(
+      `Only its designated responsible, its supervisor, its company's responsible, an administrator or a holder of ${permission} can do this`,
+    );
+  }
+
+  // The rule of assertMayConclude.
+  private async mayConclude(
+    courrier: {
+      direction: CourrierDirection;
+      ownerId?: string | null;
+      supervisorId?: string | null;
+      dossierId?: string | null;
+      createdById?: string | null;
+    },
+    userId: string,
+    permission: Permission,
+  ): Promise<boolean> {
     if (courrier.ownerId === userId || courrier.supervisorId === userId) {
-      return;
+      return true;
     }
     if (
       courrier.direction === CourrierDirection.SORTANT &&
       courrier.createdById === userId
     ) {
-      return;
+      return true;
     }
-    if ((await this.siteResponsibleOf(courrier)) === userId) return;
-    const siteId = await this.siteOfEffet(
+    if ((await this.companyResponsibleOf(courrier)) === userId) return true;
+    const companyId = await this.companyOfEffet(
       courrier.dossierId ?? null,
       courrier.createdById ?? null,
     );
-    const sites = await this.rbac.sitesWithPermission(userId, permission);
-    if (sites === 'ALL' || (siteId && sites.includes(siteId))) return;
-    if (
-      await this.rbac.hasGlobalPermission(
-        userId,
-        PermissionCode.AdminManageUsers,
-      )
-    ) {
-      return;
+    if (await this.access.hasAtCompany(userId, permission, companyId)) {
+      return true;
     }
-    throw new ForbiddenException(
-      `Only its designated responsible, its supervisor, its site's responsible, an administrator or a holder of ${permission} can do this`,
-    );
+    // An administrator of its company (role.assign, formerly a platform user
+    // administrator).
+    return this.access.hasAtCompany(userId, Permission.ROLE_ASSIGN, companyId);
   }
 
-  private async siteResponsibleOf(courrier: {
+  private async companyResponsibleOf(courrier: {
     dossierId?: string | null;
     createdById?: string | null;
   }) {
-    const siteId = await this.siteOfEffet(
+    const companyId = await this.companyOfEffet(
       courrier.dossierId ?? null,
       courrier.createdById ?? null,
     );
-    if (!siteId) return null;
-    const site = await this.database.site.findUnique({
-      where: { id: siteId },
+    if (!companyId) return null;
+    const company = await this.database.company.findUnique({
+      where: { id: companyId },
       select: { responsibleId: true },
     });
-    return site?.responsibleId ?? null;
+    return company?.responsibleId ?? null;
   }
 
   private async canValidateDispatch(
@@ -1685,26 +1908,27 @@ export class MailService {
     },
   ): Promise<boolean> {
     if (
-      await this.rbac.hasGlobalPermission(
+      await this.hasPermissionAtCourrierCompany(
         userId,
-        PermissionCode.AdminManageUsers,
-      )
-    ) {
-      return true;
-    }
-    if (
-      await this.hasPermissionAtCourrierSite(
-        userId,
-        PermissionCode.CourrierDispatch,
+        Permission.ROLE_ASSIGN,
         courrier,
       )
     ) {
       return true;
     }
     if (
-      await this.hasPermissionAtCourrierSite(
+      await this.hasPermissionAtCourrierCompany(
         userId,
-        PermissionCode.CourrierDispatchValidate,
+        Permission.INCOMING_DISPATCH,
+        courrier,
+      )
+    ) {
+      return true;
+    }
+    if (
+      await this.hasPermissionAtCourrierCompany(
+        userId,
+        Permission.INCOMING_DISPATCH_VALIDATE,
         courrier,
       )
     ) {
@@ -1713,31 +1937,35 @@ export class MailService {
     return false;
   }
 
-  // Who is told a dispatching awaits validation: the active users holding
-  // the dispatch (or dispatch-validation) permission at the effet's site,
-  // or globally.
-  private async dispatchValidatorsOf(courrier: {
+  // Who is told a dispatching awaits validation: the active users of the
+  // effet's company holding the dispatch (or dispatch-validation) permission
+  // through one of its roles.
+  // Public: ApprovalReminderService reminds them of a stalled dispatching.
+  async dispatchValidatorsOf(courrier: {
     dossierId?: string | null;
     createdById?: string | null;
   }) {
-    const siteId = await this.siteOfEffet(
+    const companyId = await this.companyOfEffet(
       courrier.dossierId ?? null,
       courrier.createdById ?? null,
     );
+    if (!companyId) return [];
     const users = await this.database.user.findMany({
       where: {
         status: UserStatus.ACTIVE,
+        companyId,
         userRoles: {
           some: {
-            OR: [{ siteId: null }, ...(siteId ? [{ siteId }] : [])],
             role: {
+              companyId,
+              archivedAt: null,
               rolePermissions: {
                 some: {
                   permission: {
                     code: {
                       in: [
-                        PermissionCode.CourrierDispatch,
-                        PermissionCode.CourrierDispatchValidate,
+                        Permission.INCOMING_DISPATCH,
+                        Permission.INCOMING_DISPATCH_VALIDATE,
                       ],
                     },
                   },
@@ -1752,8 +1980,9 @@ export class MailService {
     return users.map((user) => user.id);
   }
 
-  // The rule of awaitingValidationBy, for one courrier.
-  private async validatorOf(courrier: {
+  // The rule of awaitingValidationBy, for one courrier. Public:
+  // ApprovalReminderService reminds the validator of a stalled validation.
+  async validatorOf(courrier: {
     dossierId: string | null;
     contractId?: string | null;
     projectId?: string | null;
@@ -1769,13 +1998,13 @@ export class MailService {
         select: {
           responsibleId: true,
           contract: { select: { responsibleId: true } },
-          site: { select: { responsibleId: true } },
+          company: { select: { responsibleId: true } },
         },
       });
       return (
         dossier?.responsibleId ??
         dossier?.contract?.responsibleId ??
-        dossier?.site.responsibleId ??
+        dossier?.company.responsibleId ??
         null
       );
     }
@@ -1803,9 +2032,9 @@ export class MailService {
     if (courrier.createdById) {
       const creator = await this.database.user.findUnique({
         where: { id: courrier.createdById },
-        select: { site: { select: { responsibleId: true } } },
+        select: { company: { select: { responsibleId: true } } },
       });
-      return creator?.site?.responsibleId ?? null;
+      return creator?.company?.responsibleId ?? null;
     }
     return null;
   }
@@ -1840,7 +2069,7 @@ export class MailService {
     courrier: { id: string; dossierId: string | null },
     recipients: (string | null)[],
     actingUserId: string,
-    content: { type: string; message: string },
+    content: { type: string; message: string; params?: Record<string, string> },
   ) {
     const recipientIds = [
       ...new Set(
@@ -1865,24 +2094,26 @@ export class MailService {
 
   // Person in charge of the courrier ("Affectations"). Settable at creation
   // (CreateMailDto) or later, but only by the courrier's creator, the
-  // responsible of the dossier's owning site, or a platform admin.
+  // responsible of the dossier's owning company, or an administrator (role.assign) of its company.
   async setOwner(id: string, dto: SetOwnerDto, actingUserId: string) {
     const courrier = await this.database.courrier.findUnique({
       where: { id },
-      include: { dossier: { select: { site: true } } },
+      include: { dossier: { select: { company: true } } },
     });
     if (!courrier) {
       throw new NotFoundException(`Courrier ${id} not found`);
     }
     const isCreator = courrier.createdById === actingUserId;
-    const isSiteAdmin = courrier.dossier?.site.responsibleId === actingUserId;
-    const isPlatformAdmin = await this.rbac.hasGlobalPermission(
+    const isCompanyAdmin =
+      courrier.dossier?.company.responsibleId === actingUserId;
+    const isPlatformAdmin = await this.hasPermissionAtCourrierCompany(
       actingUserId,
-      PermissionCode.AdminManageUsers,
+      Permission.ROLE_ASSIGN,
+      courrier,
     );
-    if (!isCreator && !isSiteAdmin && !isPlatformAdmin) {
+    if (!isCreator && !isCompanyAdmin && !isPlatformAdmin) {
       throw new ForbiddenException(
-        'Only the creator, the site responsible, or a platform admin can assign who is in charge of this courrier',
+        'Only the creator, the company responsible, or an administrator of its company can assign who is in charge of this courrier',
       );
     }
     return this.database.courrier.update({
@@ -1900,7 +2131,7 @@ export class MailService {
     file: Express.Multer.File | undefined,
     userId: string,
   ) {
-    const courrier = await this.requireSortant(id, [CourrierStatus.VALIDE]);
+    const courrier = await this.requireSortant(id, 'SIGN');
     if (!file) {
       throw new BadRequestException('file (the signed scan) is required');
     }
@@ -1919,10 +2150,8 @@ export class MailService {
       userId,
       'Effet signé',
       (tx, documentId) =>
-        tx.courrier.updateMany({
-          where: { id, status: CourrierStatus.VALIDE },
+        this.move(tx, courrier, 'SIGN', {
           data: {
-            status: CourrierStatus.SIGNE,
             signedAt: new Date(dto.signedAt),
             signedById: dto.signatoryId,
             signedDocumentId: documentId,
@@ -1948,24 +2177,22 @@ export class MailService {
   // Sortant: SIGNE -> ENVOYE, under the year's next bordereau de
   // transmission (BT-AAAA-NNNNNN).
   async send(id: string, dto: SendMailDto, userId: string) {
-    const sortant = await this.requireSortant(id, SENDABLE_STATUSES);
-    const canal = await assertCanalOfSite(
+    const sortant = await this.requireSortant(id, 'SEND');
+    const canal = await assertCanalOfCompany(
       this.database,
       dto.canalId,
-      await this.siteOfEffet(sortant.dossierId, sortant.createdById),
+      await this.companyOfEffet(sortant.dossierId, sortant.createdById),
     );
     const transmittedAt = new Date(dto.transmittedAt);
-    // Its discharge is expected within its site's delay (PA·8).
+    // Its discharge is expected within its company's delay (PA·8).
     const dischargeDueDate = await this.defaultDeadline(
-      await this.siteOfEffet(sortant.dossierId, sortant.createdById),
+      await this.companyOfEffet(sortant.dossierId, sortant.createdById),
       transmittedAt,
       'dischargeExpectedDays',
     );
     const updated = await this.database.$transaction(async (tx) => {
-      const { count } = await tx.courrier.updateMany({
-        where: { id, status: { in: SENDABLE_STATUSES } },
+      await this.move(tx, sortant, 'SEND', {
         data: {
-          status: CourrierStatus.ENVOYE,
           bordereauNumber: await nextBordereauNumber(tx, new Date()),
           canalId: dto.canalId,
           transmissionMode: canal.name,
@@ -1976,11 +2203,6 @@ export class MailService {
           dischargeDueDate,
         },
       });
-      if (count === 0) {
-        throw new ConflictException(
-          'This courrier was sent meanwhile — refresh and try again',
-        );
-      }
       return tx.courrier.findUniqueOrThrow({
         where: { id },
         include: mailInclude,
@@ -2006,9 +2228,11 @@ export class MailService {
       include: {
         correspondent: { select: { name: true } },
         transmittedBy: {
-          select: { name: true, site: { select: { name: true } } },
+          select: { name: true, company: { select: { name: true } } },
         },
-        createdBy: { select: { name: true, site: { select: { name: true } } } },
+        createdBy: {
+          select: { name: true, company: { select: { name: true } } },
+        },
         children: {
           select: {
             number: true,
@@ -2031,7 +2255,10 @@ export class MailService {
       bordereauNumber: courrier.bordereauNumber,
       transmittedAt: courrier.transmittedAt,
       transmissionMode: courrier.transmissionMode,
-      issuer: { name: sender?.name ?? null, site: sender?.site?.name ?? null },
+      issuer: {
+        name: sender?.name ?? null,
+        company: sender?.company?.name ?? null,
+      },
       recipient: {
         correspondent: courrier.correspondent?.name ?? null,
         person: courrier.transmissionRecipient,
@@ -2051,19 +2278,15 @@ export class MailService {
   // A sortant is cancelled with its reason (CancelMailDto: 10 characters
   // at least); for an entrant the reason is optional.
   async cancel(id: string, reason?: string) {
-    const courrier = await this.requireStatus(id, [
-      ...SORTANT_OPEN_STATUSES,
-      ...ENTRANT_OPEN_STATUSES,
-      // An entrant whose dispatching awaits validation.
-      CourrierStatus.EN_ATTENTE_TRANSMISSION,
-    ]);
+    const courrier = await this.requireEvent(id, 'CANCEL');
     if (courrier.direction === CourrierDirection.SORTANT && !reason) {
       throw new BadRequestException(
         'reason is required to cancel a sortant (10 characters at least)',
       );
     }
     return formatCourrier(
-      await this.setStatus(courrier.id, CourrierStatus.ANNULE, {
+      await this.setStatus(courrier, 'CANCEL', {
+        reason: reason ?? null,
         data: { cancelledAt: new Date(), cancellationReason: reason ?? null },
         metadata: reason ? { reason } : undefined,
       }),
@@ -2073,40 +2296,51 @@ export class MailService {
   // Entrant: mark a received courrier as fully treated (10.2.4.8), with an
   // optional note. Its instructions still open are cancelled with it.
   async close(id: string, dto: CloseMailDto = {}, userId?: string) {
-    const courrier = await this.requireStatus(id, ENTRANT_CLOSABLE_STATUSES);
+    const courrier = await this.findOne(id);
     if (courrier.direction !== CourrierDirection.ENTRANT) {
       throw new BadRequestException('Only an incoming courrier can be closed');
     }
+    this.assertAllowed(courrier, 'CLOSE');
     if (userId) {
-      await this.assertMayConclude(
-        courrier,
-        userId,
-        PermissionCode.CourrierClose,
-      );
+      await this.assertMayConclude(courrier, userId, Permission.INCOMING_CLOSE);
     }
     const note = dto.note || null;
-    const [{ count: cancelledInstructions }, updated] =
-      await this.database.$transaction([
-        this.database.instruction.updateMany({
+    const { cancelledInstructions, updated } = await this.database.$transaction(
+      async (tx) => {
+        // Its open instructions end with it (system change: the closing decided it).
+        const open = await tx.instruction.findMany({
           where: {
             courrierId: id,
             status: { notIn: INSTRUCTION_DONE_STATUSES },
           },
-          data: {
-            status: InstructionStatus.ANNULEE,
-            cancellationReason: 'Effet clôturé',
-          },
-        }),
-        this.database.courrier.update({
-          where: { id },
-          data: {
-            status: CourrierStatus.CLOTURE,
-            closedAt: new Date(),
-            closingNote: note,
-          },
-          include: mailInclude,
-        }),
-      ]);
+          select: { id: true, status: true },
+        });
+        for (const instruction of open) {
+          await this.workflow.transition(tx, {
+            table: INSTRUCTION_STATES,
+            delegate: tx.instruction,
+            entityId: instruction.id,
+            event: 'CANCEL_BY_COURRIER',
+            from: instruction.status,
+            reason: 'Effet clôturé',
+            data: { cancellationReason: 'Effet clôturé' },
+            system: true,
+            companyId: courrier.companyId,
+          });
+        }
+        await this.move(tx, courrier, 'CLOSE', {
+          reason: note,
+          data: { closedAt: new Date(), closingNote: note },
+        });
+        return {
+          cancelledInstructions: open.length,
+          updated: await tx.courrier.findUniqueOrThrow({
+            where: { id },
+            include: mailInclude,
+          }),
+        };
+      },
+    );
     this.recordCourrierEvent(id, 'COURRIER_CLOTURE', {
       ...(note ? { note } : {}),
       cancelledInstructions,
@@ -2123,17 +2357,15 @@ export class MailService {
       await this.assertMayConclude(
         courrier,
         userId,
-        PermissionCode.CourrierArchive,
+        courrier.direction === CourrierDirection.SORTANT
+          ? Permission.OUTGOING_ARCHIVE
+          : Permission.INCOMING_ARCHIVE,
       );
     }
-    const allowed = ARCHIVABLE_STATUSES[courrier.direction];
-    if (!allowed.includes(courrier.status)) {
-      throw new BadRequestException(
-        `Courrier is ${courrier.status}, expected one of: ${allowed.join(', ')}`,
-      );
-    }
+    this.assertAllowed(courrier, 'ARCHIVE');
     return formatCourrier(
-      await this.setStatus(courrier.id, CourrierStatus.ARCHIVE, {
+      await this.setStatus(courrier, 'ARCHIVE', {
+        reason: reason ?? null,
         data: {
           archivedAt: new Date(),
           archiveReason: reason ?? null,
@@ -2147,12 +2379,14 @@ export class MailService {
   // Inverse of archive(): back to the status it was archived from (an
   // entrant archived before that was recorded: CLOTURE).
   async unarchive(id: string, userId?: string, note?: string) {
-    const courrier = await this.requireStatus(id, [CourrierStatus.ARCHIVE]);
+    const courrier = await this.requireEvent(id, 'UNARCHIVE');
     if (userId) {
       await this.assertMayConclude(
         courrier,
         userId,
-        PermissionCode.CourrierArchive,
+        courrier.direction === CourrierDirection.SORTANT
+          ? Permission.OUTGOING_ARCHIVE
+          : Permission.INCOMING_ARCHIVE,
       );
     }
     const status =
@@ -2161,7 +2395,9 @@ export class MailService {
         ? CourrierStatus.VALIDE
         : CourrierStatus.CLOTURE);
     return formatCourrier(
-      await this.setStatus(courrier.id, status, {
+      await this.setStatus(courrier, 'UNARCHIVE', {
+        to: status,
+        reason: note ?? null,
         data: {
           archivedAt: null,
           archiveReason: null,
@@ -2244,31 +2480,31 @@ export class MailService {
   // The global "Courrier" type, given to effets registered without a type.
   private async defaultEffetTypeId(): Promise<string | null> {
     const type = await this.database.effetType.findFirst({
-      where: { name: DEFAULT_EFFET_TYPE, siteId: null },
+      where: { name: DEFAULT_EFFET_TYPE, companyId: null },
       select: { id: true },
     });
     return type?.id ?? null;
   }
 
-  // The site an effet belongs to: its dossier's, or — registered without
+  // The company an effet belongs to: its dossier's, or — registered without
   // one — its registrant's.
-  private async siteOfEffet(
+  private async companyOfEffet(
     dossierId: string | null,
     createdById: string | null,
   ): Promise<string | null> {
     if (dossierId) {
       const dossier = await this.database.dossier.findUnique({
         where: { id: dossierId },
-        select: { siteId: true },
+        select: { companyId: true },
       });
-      return dossier?.siteId ?? null;
+      return dossier?.companyId ?? null;
     }
     if (!createdById) return null;
     const registrant = await this.database.user.findUnique({
       where: { id: createdById },
-      select: { siteId: true },
+      select: { companyId: true },
     });
-    return registrant?.siteId ?? null;
+    return registrant?.companyId ?? null;
   }
 
   // Type, physical fields and bordereau, checked before anything is
@@ -2277,7 +2513,7 @@ export class MailService {
   // to store.
   private async checkEffetFields(
     input: EffetFields,
-    effet: { direction: CourrierDirection; siteId: string | null },
+    effet: { direction: CourrierDirection; companyId: string | null },
     current?: EffetFields & { id: string; typeId: string | null },
   ): Promise<string | null> {
     const typeId =
@@ -2296,9 +2532,9 @@ export class MailService {
           `The effet type "${type.name}" is inactive and can no longer be chosen`,
         );
       }
-      if (type.siteId && type.siteId !== effet.siteId) {
+      if (type.companyId && type.companyId !== effet.companyId) {
         throw new BadRequestException(
-          `The effet type "${type.name}" belongs to another site`,
+          `The effet type "${type.name}" belongs to another company`,
         );
       }
     }
@@ -2402,16 +2638,12 @@ export class MailService {
   }
 
   private async dischargeSortant(
-    courrier: { id: string; status: CourrierStatus },
+    courrier: Parameters<MailService['move']>[1],
     userId: string,
     dto: DischargeMailDto,
     file: Express.Multer.File | undefined,
   ) {
-    if (courrier.status !== CourrierStatus.ENVOYE) {
-      throw new BadRequestException(
-        `Courrier is ${courrier.status}, expected one of: ENVOYE`,
-      );
-    }
+    this.assertAllowed(courrier, 'DISCHARGE');
     const { receivedBy, dischargedAt } = dto;
     if (!file || !receivedBy || !dischargedAt) {
       throw new BadRequestException(
@@ -2424,10 +2656,8 @@ export class MailService {
       userId,
       'Bordereau déchargé',
       (tx, documentId) =>
-        tx.courrier.updateMany({
-          where: { id: courrier.id, status: CourrierStatus.ENVOYE },
+        this.move(tx, courrier, 'DISCHARGE', {
           data: {
-            status: CourrierStatus.DECHARGE,
             dischargedAt: new Date(dischargedAt),
             dischargedById: userId,
             dischargedStamp: true,
@@ -2444,9 +2674,9 @@ export class MailService {
   }
 
   // Stores `file` as a document of the courrier, then — in one transaction —
-  // records it and applies `transition` (a guarded updateMany). If the
-  // transition finds the courrier changed meanwhile, nothing is recorded and
-  // the stored file is removed.
+  // records it and applies `transition` (a workflow move, conditional on the
+  // status read). If the transition finds the courrier changed meanwhile
+  // (409), nothing is recorded and the stored file is removed.
   private async withUploadedDocument(
     courrierId: string,
     file: Express.Multer.File,
@@ -2455,7 +2685,7 @@ export class MailService {
     transition: (
       tx: Prisma.TransactionClient,
       documentId: string,
-    ) => Promise<{ count: number }>,
+    ) => Promise<unknown>,
   ) {
     const { key } = await this.storage.upload(file.buffer, {
       originalName: file.originalname,
@@ -2475,12 +2705,7 @@ export class MailService {
             uploadedById: userId,
           },
         });
-        const { count } = await transition(tx, document.id);
-        if (count === 0) {
-          throw new ConflictException(
-            'This courrier changed meanwhile — refresh and try again',
-          );
-        }
+        await transition(tx, document.id);
         return tx.courrier.findUniqueOrThrow({
           where: { id: courrierId },
           include: mailInclude,
@@ -2492,13 +2717,23 @@ export class MailService {
     }
   }
 
+  /** Removes files stored for documents that were never written. */
+  private async deleteStoredFiles(documents: { storageKey: string }[]) {
+    await Promise.all(
+      documents.map(({ storageKey }) =>
+        this.storage.delete(storageKey).catch(() => undefined),
+      ),
+    );
+  }
+
   // Independent from the dossier's own access list (see CourrierAccess in
   // schema.prisma) — a user with access to the dossier is not automatically
   // granted access to this courrier, and vice versa.
   async getAccess(id: string) {
     await this.findOne(id);
     return this.database.courrierAccess.findMany({
-      where: { courrierId: id },
+      // Not the people deleted in the core (C9).
+      where: { courrierId: id, user: { deletedAt: null } },
       include: courrierAccessInclude,
       orderBy: { createdAt: 'asc' },
     });
@@ -2534,10 +2769,10 @@ export class MailService {
     return this.getAccess(id);
   }
 
-  // The sites where the caller may read courriers: as dossiers, and as
+  // The companies where the caller may read courriers: as dossiers, and as
   // registrants (for entrants not yet attached to a dossier).
   // Editing, removing or cancelling: whoever made it or has it in charge, or
-  // the permission at its site. Seeing it is not enough.
+  // the permission at its company. Seeing it is not enough.
   async assertMayEdit(id: string, userId: string) {
     const courrier = await this.database.courrier.findUnique({
       where: { id },
@@ -2550,28 +2785,44 @@ export class MailService {
       },
     });
     if (!courrier) throw new NotFoundException(`Courrier ${id} not found`);
+    if (await this.mayEdit(courrier, userId)) return;
+    throw new ForbiddenException(
+      `Missing permission at this company: ${Permission.INCOMING_UPDATE}`,
+    );
+  }
+
+  // The rule of assertMayEdit: its author, its designated responsible or its
+  // supervisor, or the update permission at its company.
+  private async mayEdit(
+    courrier: {
+      direction: CourrierDirection;
+      dossierId: string | null;
+      createdById: string | null;
+      ownerId: string | null;
+      supervisorId: string | null;
+    },
+    userId: string,
+  ): Promise<boolean> {
     if (
       [courrier.createdById, courrier.ownerId, courrier.supervisorId].includes(
         userId,
       )
     ) {
-      return;
+      return true;
     }
     const codes = [
-      PermissionCode.CourrierUpdate,
-      PermissionCode.CourrierUpdateDraft,
+      Permission.INCOMING_UPDATE,
+      Permission.INCOMING_UPDATE_DRAFT,
       ...(courrier.direction === CourrierDirection.SORTANT
-        ? [PermissionCode.CourrierWriteSortant]
+        ? [Permission.OUTGOING_UPDATE]
         : []),
     ];
     for (const code of codes) {
-      if (await this.hasPermissionAtCourrierSite(userId, code, courrier)) {
-        return;
+      if (await this.hasPermissionAtCourrierCompany(userId, code, courrier)) {
+        return true;
       }
     }
-    throw new ForbiddenException(
-      `Missing permission at this site: ${PermissionCode.CourrierUpdate}`,
-    );
+    return false;
   }
 
   // An effet the user may not see (visibleMailsWhere) is reported as not
@@ -2589,7 +2840,7 @@ export class MailService {
           ...visibleMailsWhere(
             courrier.direction,
             userId,
-            await this.readableSites(userId),
+            await this.readableCompanies(userId, courrier.direction),
           ),
         },
       }));
@@ -2598,87 +2849,143 @@ export class MailService {
     }
   }
 
-  // `?siteId=` on the lists: the caller's own site or one where they may read
-  // effets. Any other site gives nothing, even an effet entrusted to them
-  // personally — that one stays in their lists without the filter.
-  private async siteScope(userId: string, siteId?: string) {
-    if (!siteId) return undefined;
-    return (await this.rbac.worksAtSite(
-      userId,
-      PermissionCode.CourrierRead,
-      siteId,
-    ))
-      ? siteId
+  // `?companyId=` on the lists: the caller's own company. Any other company
+  // gives nothing, even an effet entrusted to them personally — that one stays
+  // in their lists without the filter.
+  private async companyScope(userId: string, companyId?: string) {
+    if (!companyId) return undefined;
+    return (await this.access.worksAtCompany(userId, companyId))
+      ? companyId
       : { in: [] };
   }
 
-  private async readableSites(userId: string): Promise<ReadableSites> {
+  // The caller's company when they may read effets of that direction
+  // (incoming.read / outgoing.read), else none.
+  private async readableCompanies(
+    userId: string,
+    direction: CourrierDirection,
+  ): Promise<ReadableCompanies> {
+    const read =
+      direction === CourrierDirection.SORTANT
+        ? Permission.OUTGOING_READ
+        : Permission.INCOMING_READ;
     const [dossier, registrant] = await Promise.all([
-      this.rbac.siteFilter(
+      this.access.companyFilter(
         userId,
-        PermissionCode.CourrierRead,
-        (siteId): Prisma.DossierWhereInput => ({ siteId }),
+        read,
+        (companyId): Prisma.DossierWhereInput => ({ companyId }),
       ),
-      this.rbac.siteFilter(
+      this.access.companyFilter(
         userId,
-        PermissionCode.CourrierRead,
-        (siteId): Prisma.UserWhereInput => ({ siteId }),
+        read,
+        (companyId): Prisma.UserWhereInput => ({ companyId }),
       ),
     ]);
     return { dossier, registrant };
   }
 
   // An entrant registered without its dossier belongs to the registrant's
-  // site — so the registrant needs one.
-  private async assertRegistrantHasSite(userId: string) {
+  // company — so the registrant needs one.
+  private async assertRegistrantHasCompany(userId: string) {
     const registrant = await this.database.user.findUnique({
       where: { id: userId },
-      select: { siteId: true },
+      select: { companyId: true },
     });
-    if (!registrant?.siteId) {
+    if (!registrant?.companyId) {
       throw new BadRequestException(
-        'dossierId is required: you belong to no site the courrier could be registered on',
+        'dossierId is required: you belong to no company the courrier could be registered on',
       );
     }
   }
 
-  private async requireSortant(id: string, allowed: CourrierStatus[]) {
-    const courrier = await this.requireStatus(id, allowed);
+  // A sortant whose table allows `event` from its status (409 INVALID_TRANSITION otherwise).
+  private async requireSortant(id: string, event: CourrierEvent) {
+    const courrier = await this.findOne(id);
     if (courrier.direction !== CourrierDirection.SORTANT) {
       throw new BadRequestException('Only a sortant can go through this step');
     }
+    this.assertAllowed(courrier, event);
     return courrier;
   }
 
-  private async requireStatus(id: string, allowed: CourrierStatus[]) {
+  // The courrier, when its direction's table allows `event` from its status:
+  // 409 INVALID_TRANSITION otherwise.
+  private async requireEvent(id: string, event: CourrierEvent) {
     const courrier = await this.findOne(id);
-    if (!allowed.includes(courrier.status)) {
-      throw new BadRequestException(
-        `Courrier is ${courrier.status}, expected one of: ${allowed.join(', ')}`,
-      );
-    }
+    this.assertAllowed(courrier, event);
     return courrier;
   }
 
-  // `data`: written with the status; `action` and `metadata`: its journal
-  // entry (COURRIER_<status> by default).
+  private assertAllowed(
+    courrier: { direction: CourrierDirection; status: CourrierStatus },
+    event: CourrierEvent,
+  ) {
+    this.workflow.assertAllowed(
+      courrierStates(courrier.direction),
+      courrier.status,
+      event,
+    );
+  }
+
+  /**
+   * One status change of a courrier through the workflow engine (its direction's table),
+   * conditional on the status read, recorded in StatusHistory — inside `tx`.
+   */
+  private move(
+    tx: Prisma.TransactionClient,
+    courrier: {
+      id: string;
+      direction: CourrierDirection;
+      status: CourrierStatus;
+      companyId?: string | null;
+    },
+    event: CourrierEvent,
+    options: {
+      to?: CourrierStatus;
+      reason?: string | null;
+      data?: Prisma.CourrierUncheckedUpdateManyInput;
+      system?: boolean;
+    } = {},
+  ) {
+    return this.workflow.transition(tx, {
+      table: courrierStates(courrier.direction),
+      delegate: tx.courrier,
+      entityId: courrier.id,
+      event,
+      from: courrier.status,
+      to: options.to,
+      reason: options.reason,
+      data: options.data,
+      system: options.system,
+      ...(courrier.companyId !== undefined
+        ? { companyId: courrier.companyId }
+        : {}),
+    });
+  }
+
+  // `move` in its own transaction, then the courrier as it is now. `data`: written with
+  // the status; `action` and `metadata`: its journal entry (COURRIER_<status> by default).
   private async setStatus(
-    id: string,
-    status: CourrierStatus,
+    courrier: Parameters<MailService['move']>[1],
+    event: CourrierEvent,
     extra: {
-      data?: Prisma.CourrierUncheckedUpdateInput;
+      to?: CourrierStatus;
+      reason?: string | null;
+      data?: Prisma.CourrierUncheckedUpdateManyInput;
       action?: string;
       metadata?: Record<string, unknown>;
     } = {},
   ) {
-    const updated = await this.database.courrier.update({
-      where: { id },
-      data: { ...extra.data, status },
-      include: mailInclude,
+    const updated = await this.database.$transaction(async (tx) => {
+      await this.move(tx, courrier, event, extra);
+      return tx.courrier.findUniqueOrThrow({
+        where: { id: courrier.id },
+        include: mailInclude,
+      });
     });
     this.recordCourrierEvent(
-      id,
-      extra.action ?? `COURRIER_${status}`,
+      courrier.id,
+      extra.action ?? `COURRIER_${updated.status}`,
       extra.metadata,
     );
     return updated;
@@ -2799,8 +3106,8 @@ export class MailService {
     const visible = visibleMailsWhere(
       CourrierDirection.ENTRANT,
       userId,
-      await this.readableSites(userId),
-      await this.siteScope(userId, query.siteId),
+      await this.readableCompanies(userId, CourrierDirection.ENTRANT),
+      await this.companyScope(userId, query.companyId),
     );
     const where = incomingWhere(query, visible);
 
@@ -2870,22 +3177,12 @@ type EffetFields = {
   returnExpected?: boolean | null;
 };
 
-// Statuses an entrant can be transmitted from: dispatched (AFFECTE), or
-// registered with its dossier.
-const TRANSMITTABLE_STATUSES: CourrierStatus[] = [
-  CourrierStatus.RECU,
-  CourrierStatus.ENREGISTRE,
-  CourrierStatus.AFFECTE,
-];
-
 // Transmitting hands an entrant to its designated responsible: only an
-// entrant whose dossier (or contract) is known, not yet transmitted.
-// `status` is omitted when the caller checks it itself (requireStatus) or
-// the courrier is being created.
+// entrant whose dossier (or contract) is known. Its status is the TRANSMIT
+// rule of COURRIER_ENTRANT_STATES, checked by the caller.
 function assertTransmittable(
   direction: CourrierDirection,
   dossierOrContractId: string | null,
-  status?: CourrierStatus,
 ) {
   if (direction !== CourrierDirection.ENTRANT) {
     throw new BadRequestException('Only an entrant can be transmitted');
@@ -2895,54 +3192,49 @@ function assertTransmittable(
       'Attach this courrier to its dossier before transmitting it',
     );
   }
-  if (status && !TRANSMITTABLE_STATUSES.includes(status)) {
-    throw new BadRequestException(
-      `Courrier is ${status} and has already been transmitted`,
-    );
-  }
 }
 
-type ReadableSites = {
+type ReadableCompanies = {
   dossier: Prisma.DossierWhereInput;
   registrant: Prisma.UserWhereInput;
 };
 
 // Incoming/outgoing courriers the caller may see: those in dossiers visible
-// to them (see visibleDossierWhere) on the sites they may read courriers at,
+// to them (see visibleDossierWhere) on the companies they may read courriers at,
 // their own drafts not yet attached to a dossier, and the entrants
-// registered on those sites still waiting for their dossier — someone has
+// registered on those companies still waiting for their dossier — someone has
 // to see them to attach it.
 function visibleMailsWhere(
   direction: CourrierDirection,
   userId: string,
-  sites: ReadableSites,
-  siteId?: string | { in: string[] },
+  companies: ReadableCompanies,
+  companyId?: string | { in: string[] },
 ): Prisma.CourrierWhereInput {
   const branches: Prisma.CourrierWhereInput[] = [
-    { dossier: { AND: [visibleDossierWhere(userId), sites.dossier] } },
+    { dossier: { AND: [visibleDossierWhere(userId), companies.dossier] } },
     { dossierId: null, createdById: userId },
     // Whoever it is entrusted to — its designated responsible (e.g. a
     // contract's, when dispatched to a contract) and its supervisor —
     // sees it, wherever it sits.
     { ownerId: userId },
     { supervisorId: userId },
-    // Without a dossier: its registrant's site's effets — for a sortant,
+    // Without a dossier: its registrant's company's effets — for a sortant,
     // once submitted (its validator, e.g. a contract's responsible, must
     // open it); a draft stays its author's own.
     direction === CourrierDirection.ENTRANT
-      ? { dossierId: null, createdBy: sites.registrant }
+      ? { dossierId: null, createdBy: companies.registrant }
       : {
           dossierId: null,
           status: { not: CourrierStatus.BROUILLON },
-          createdBy: sites.registrant,
+          createdBy: companies.registrant,
         },
   ];
   // Kept as a single OR at the top level: callers spread this next to their
-  // own AND. `siteId` only narrows what the caller may already see.
+  // own AND. `companyId` only narrows what the caller may already see.
   return {
     direction,
-    OR: siteId
-      ? [{ AND: [{ OR: branches }, courrierOfSite(siteId)] }]
+    OR: companyId
+      ? [{ AND: [{ OR: branches }, courrierOfCompany(companyId)] }]
       : branches,
   };
 }

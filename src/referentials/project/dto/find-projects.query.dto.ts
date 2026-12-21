@@ -1,6 +1,6 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEnum, IsOptional, IsUUID } from 'class-validator';
-import { ProjectStatus } from '../../../../generated/prisma/client';
+import { IsEnum, IsOptional, IsString, IsUUID } from 'class-validator';
+import { ProjectStatus } from '../../../generated/prisma/client';
 import { PaginationQueryDto } from '../../../common/dto/pagination.query.dto';
 
 // `search` (inherited) matches the project's name or reference.
@@ -11,10 +11,19 @@ export class FindProjectsQueryDto extends PaginationQueryDto {
   status?: ProjectStatus;
 
   @ApiPropertyOptional({
+    example: 'ACTIVE,SUSPENDED',
     description:
-      "Only this site's projects (a platform administrator; anyone else only ever sees their own site's)",
+      'Comma-separated statuses (a picker: the projects still offered, ACTIVE and SUSPENDED); ignored with `status`',
   })
   @IsOptional()
-  @IsUUID('4')
-  siteId?: string;
+  @IsString()
+  statuses?: string;
+
+  @ApiPropertyOptional({
+    description:
+      "Only this company's projects (one only ever sees their own company's)",
+  })
+  @IsOptional()
+  @IsUUID('all')
+  companyId?: string;
 }
