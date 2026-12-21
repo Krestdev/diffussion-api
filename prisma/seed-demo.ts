@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { randomInt, randomUUID } from 'node:crypto';
 import { PrismaPg } from '@prisma/adapter-pg';
-import { Pool } from 'pg';
+import { Client, Pool } from 'pg';
 import {
   AnalysisOpinion,
   AnalysisSheetStatus,
@@ -68,8 +68,8 @@ import {
 } from './seed-demo.data';
 
 /**
- * Demo data for a LOCAL Diffusion database: about three months of invented activity, on every
- * screen. Run it with `npm run db:seed:demo`.
+ * Demo data for a Diffusion database: about three months of invented activity, on every screen.
+ * Run it with `npm run db:seed:demo` (local database).
  *
  * - People and companies belong to the CREAPP core. With SEED_CORE_DATABASE_URL (the local core's
  *   database, only read) the company SEED_TENANT (its slug, default creaconsult-demo) and its
@@ -78,6 +78,16 @@ import {
  * - It never deletes nor changes existing activity, and stops when the company already has effets.
  * - Every status is reached through the application's transition tables, with its history.
  * - Nothing is uploaded: the documents are listed, but opening one fails (no stored file).
+ * - One transaction: an error leaves nothing. SEED_DRY_RUN=yes does everything, prints the counts,
+ *   then cancels it all.
+ *
+ * Online (NODE_ENV=production, or a database that is not on localhost): refused unless
+ * SEED_ALLOW_PRODUCTION=yes and SEED_COMPANY (the company's name or id) are set.
+ * - The company must already be synced here; the core's database is never read.
+ * - Only demo accounts (email ending in « .local ») get roles, tasks and notifications, with the
+ *   company's responsible as the administrator. At least 12 demo accounts are needed.
+ * - From the image, `npm run build:seed` having made dist-seed:
+ *   SEED_ALLOW_PRODUCTION=yes SEED_COMPANY=<name> SEED_DRY_RUN=yes node dist-seed/prisma/seed-demo.js
  */
 
 const DAY = 86_400_000;
@@ -85,8 +95,32 @@ const HOUR = 3_600_000;
 const NOW = new Date();
 
 const url = process.env.DATABASE_URL ?? '';
+/** Where a database address leads, read as the driver reads it (« ?host= » included). */
+const targetOf = (value: string) => {
+  try {
+    const { host, database } = new Client({ connectionString: value });
+    return { host, database };
+  } catch {
+    // The driver's own error may quote the address, password included.
+    throw new Refusal('The database address is not valid');
+  }
+};
 const isLocal = (value: string) =>
-  ['localhost', '127.0.0.1', '[::1]'].includes(new URL(value).hostname);
+  ['localhost', '127.0.0.1', '::1', '[::1]'].includes(targetOf(value).host);
+
+/** A run that must not happen: only its message is shown. */
+class Refusal extends Error {}
+/** Thrown at the end of a dry run, to cancel the transaction. */
+class DryRun extends Error {}
+
+const companyWanted = process.env.SEED_COMPANY?.trim();
+/** Set by main(): the online rules apply. */
+let online = false;
+
+/** Two runs at once would both find the company empty (pg advisory lock id). */
+const SEED_LOCK = 4_000_799;
+/** Online, the rows written one by one take a network round trip each. */
+const TIMEOUT_MS = 10 * 60_000;
 
 type Person = { id: string; name: string; email: string; function: string };
 type Status = { id: string; status: string };
@@ -453,6 +487,25 @@ type Team = {
   readers: Person[];
 };
 
+/** The people teamOf always takes, besides the administrator. */
+const TEAM_SIZE = 12;
+const isDemoAccount = (person: Person) => /\.local$/i.test(person.email);
+
+/** Online, real people are left alone: the demo accounts, and the responsible as administrator. */
+function demoPeople(people: Person[], responsibleId: string | null) {
+  const admin = people.find((person) => person.id === responsibleId);
+  if (!admin)
+    throw new Refusal('The company has no active responsible: nothing written');
+  const demo = people.filter(
+    (person) => person !== admin && isDemoAccount(person),
+  );
+  if (demo.length < TEAM_SIZE)
+    throw new Refusal(
+      `The demo needs at least ${TEAM_SIZE} active demo accounts (email ending in .local) besides the responsible: ${demo.length} found, nothing written`,
+    );
+  return [admin, ...demo];
+}
+
 function teamOf(people: Person[], adminId: string): Team {
   const rest = people.filter((person) => person.id !== adminId);
   const taken = new Set<string>();
@@ -463,7 +516,10 @@ function teamOf(people: Person[], adminId: string): Team {
       jobs
         .map((job) => free.find((candidate) => job.test(candidate.function)))
         .find(Boolean) ?? free[0];
-    if (!person) throw new Error('The company needs at least 12 active people');
+    if (!person)
+      throw new Refusal(
+        `The company needs at least ${TEAM_SIZE + 1} active people`,
+      );
     taken.add(person.id);
     return person;
   };
@@ -2346,8 +2402,16 @@ function presence(people: Person[]) {
 }
 
 function delegations(team: Team, roleIds: Map<string, string>) {
-  const manager = roleIds.get('CHEF_PROJET')!;
-  const plan: [Person, Person, string, string, number, number, string][] = [
+  const manager = roleIds.get('CHEF_PROJET');
+  const plan: [
+    Person,
+    Person,
+    string | undefined,
+    string,
+    number,
+    number,
+    string,
+  ][] = [
     [
       team.managers[0],
       team.managers[1],
@@ -2369,7 +2433,7 @@ function delegations(team: Team, roleIds: Map<string, string>) {
     [
       team.director,
       team.adminDispatcher,
-      roleIds.get('DIRECTION')!,
+      roleIds.get('DIRECTION'),
       'Approbation et signature des sortants',
       -2,
       5,
@@ -2378,7 +2442,7 @@ function delegations(team: Team, roleIds: Map<string, string>) {
     [
       team.adminDispatcher,
       team.dispatcher,
-      roleIds.get('ADMIN_DISPATCHER')!,
+      roleIds.get('ADMIN_DISPATCHER'),
       'Validation des dispatchings',
       12,
       26,
@@ -2386,6 +2450,8 @@ function delegations(team: Team, roleIds: Map<string, string>) {
     ],
   ];
   for (const [from, to, roleId, responsibility, start, end, reason] of plan) {
+    // The company archived that role, or never had it.
+    if (!roleId) continue;
     const id = randomUUID();
     const createdAt = daysAgo(Math.max(3, 3 - start));
     rows.delegations.push({
@@ -2578,18 +2644,52 @@ async function companyFromCore(tx: Prisma.TransactionClient, coreUrl: string) {
 }
 
 async function companyHere(tx: Prisma.TransactionClient) {
-  const name = process.env.SEED_COMPANY?.trim();
   const found = await tx.company.findMany({
-    where: { status: 'ACTIVE', ...(name ? { name } : {}) },
+    where: {
+      status: 'ACTIVE',
+      ...(online ? { coreSyncedAt: { not: null } } : {}),
+      ...(companyWanted
+        ? {
+            OR: [
+              { id: companyWanted },
+              { name: { equals: companyWanted, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+    },
     select: { id: true, name: true },
   });
-  if (found.length !== 1)
-    throw new Error(
-      found.length
-        ? `Several companies here (${found.map((c) => c.name).join(', ')}): name one in SEED_COMPANY`
+  if (found.length > 1)
+    throw new Refusal(
+      `Several companies here (${found.map((c) => `${c.name}: ${c.id}`).join(', ')}): give one's id in SEED_COMPANY`,
+    );
+  if (found.length === 0)
+    throw new Refusal(
+      companyWanted
+        ? `No active company « ${companyWanted} » here${online ? ', synced from the core' : ''}`
         : 'No company here: set SEED_CORE_DATABASE_URL to the local core database',
     );
   return found[0].id;
+}
+
+const CRITERIA = [
+  'Forme',
+  'Fonctionnalité',
+  'Constitution',
+  'Conformité aux cahiers des charges',
+  'Exploitabilité',
+  'Autres conformités',
+].map((label, index) => ({ label, order: index + 1 }));
+
+/** The criteria common to every company: only completed locally. */
+async function commonCriteria(tx: Prisma.TransactionClient) {
+  for (const data of CRITERIA)
+    if (
+      !(await tx.analysisCriterionTemplate.findFirst({
+        where: { label: data.label, companyId: null },
+      }))
+    )
+      await tx.analysisCriterionTemplate.create({ data });
 }
 
 async function referentials(tx: Prisma.TransactionClient) {
@@ -2653,12 +2753,21 @@ async function roles(tx: Prisma.TransactionClient, team: Team) {
       (p) => [p.code, p.id],
     ),
   );
+  // A role the company already has is used as it is, unless archived (nobody holds those).
+  const ids = new Map(
+    (await tx.role.findMany({ where: { companyId, archivedAt: null } })).map(
+      (role) => [role.code, role.id],
+    ),
+  );
   for (const { permissions: codes, ...role } of DEMO_ROLES) {
     const existing = await tx.role.findFirst({
       where: { companyId, OR: [{ code: role.code }, { name: role.name }] },
     });
-    if (existing) continue;
-    await tx.role.create({
+    if (existing) {
+      if (!existing.archivedAt) ids.set(role.code, existing.id);
+      continue;
+    }
+    const { id } = await tx.role.create({
       data: {
         ...role,
         companyId,
@@ -2669,13 +2778,8 @@ async function roles(tx: Prisma.TransactionClient, team: Team) {
         },
       },
     });
+    ids.set(role.code, id);
   }
-  const ids = new Map(
-    (await tx.role.findMany({ where: { companyId } })).map((role) => [
-      role.code,
-      role.id,
-    ]),
-  );
   const holders: [string, Person[]][] = [
     ['DIRECTION', [team.director]],
     ['RECEPTIONIST', [team.reception]],
@@ -2756,27 +2860,11 @@ async function write(tx: Prisma.TransactionClient) {
 }
 
 async function seed(tx: Prisma.TransactionClient) {
-  await syncPermissionCatalog(tx);
-  for (const [index, label] of [
-    'Forme',
-    'Fonctionnalité',
-    'Constitution',
-    'Conformité aux cahiers des charges',
-    'Exploitabilité',
-    'Autres conformités',
-  ].entries())
-    if (
-      !(await tx.analysisCriterionTemplate.findFirst({
-        where: { label, companyId: null },
-      }))
-    )
-      await tx.analysisCriterionTemplate.create({
-        data: { label, order: index + 1 },
-      });
-
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(${SEED_LOCK})`;
   const coreUrl = process.env.SEED_CORE_DATABASE_URL?.trim();
   if (coreUrl && !isLocal(coreUrl))
-    throw new Error('SEED_CORE_DATABASE_URL must be a local database');
+    throw new Refusal('SEED_CORE_DATABASE_URL must be a local database');
+  if (!online) await commonCriteria(tx);
   companyId = coreUrl
     ? await companyFromCore(tx, coreUrl)
     : await companyHere(tx);
@@ -2790,9 +2878,9 @@ async function seed(tx: Prisma.TransactionClient) {
     console.log(
       `« ${company.name} » already has ${existing} effets: nothing was added.`,
     );
-    return false;
+    return;
   }
-  const people: Person[] = (
+  const everyone: Person[] = (
     await tx.user.findMany({
       where: { companyId, status: 'ACTIVE', deletedAt: null },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
@@ -2803,12 +2891,21 @@ async function seed(tx: Prisma.TransactionClient) {
     email,
     function: job ?? '',
   }));
+  const people = online
+    ? demoPeople(everyone, company.responsibleId)
+    : everyone;
   const adminId =
     company.responsibleId &&
     people.some((person) => person.id === company.responsibleId)
       ? company.responsibleId
       : people[0]?.id;
   const team = teamOf(people, adminId);
+  console.log(`Company « ${company.name} » (${companyId})`);
+  if (online)
+    console.log(
+      `Team: ${people.length - 1} demo accounts, ${team.admin.name} as administrator; ${everyone.length - people.length} other people left out`,
+    );
+  await syncPermissionCatalog(tx);
   userAgents = [
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36',
     'Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0',
@@ -2820,15 +2917,18 @@ async function seed(tx: Prisma.TransactionClient) {
   if (types.length === 0)
     throw new Error('No effet type here: apply the migrations first');
   // A company synced before the common criteria existed has none of its own.
-  if (!(await tx.analysisCriterionTemplate.count({ where: { companyId } })))
-    await tx.analysisCriterionTemplate.createMany({
-      data: (
-        await tx.analysisCriterionTemplate.findMany({
-          where: { companyId: null },
-          select: { label: true, order: true },
-        })
-      ).map((criterion) => ({ ...criterion, companyId })),
+  if (!(await tx.analysisCriterionTemplate.count({ where: { companyId } }))) {
+    const common = await tx.analysisCriterionTemplate.findMany({
+      where: { companyId: null },
+      select: { label: true, order: true },
     });
+    await tx.analysisCriterionTemplate.createMany({
+      data: (common.length ? common : CRITERIA).map((criterion) => ({
+        ...criterion,
+        companyId,
+      })),
+    });
+  }
   const templates = await tx.analysisCriterionTemplate.findMany({
     where: { companyId, isActive: true, appliedByDefault: true },
     orderBy: { order: 'asc' },
@@ -2889,21 +2989,48 @@ async function seed(tx: Prisma.TransactionClient) {
   console.log(`✓ « ${company.name} »: ${people.length} people`);
   for (const [name, list] of Object.entries(rows))
     console.log(`  ${name.padEnd(18)} ${list.length}`);
-  return true;
+}
+
+/** Refuses a run on anything but a local database, unless it is clearly asked for. */
+function checkTarget() {
+  if (!url) throw new Refusal('DATABASE_URL is not set');
+  const { host, database } = targetOf(url);
+  online = !isLocal(url) || process.env.NODE_ENV === 'production';
+  console.log(
+    `Database « ${database} » on ${host}${online ? ' (online rules)' : ''}, company ${companyWanted ? `« ${companyWanted} »` : 'not named'}`,
+  );
+  if (!online) return;
+  if (process.env.SEED_ALLOW_PRODUCTION !== 'yes')
+    throw new Refusal(
+      'Production, or not a local database: set SEED_ALLOW_PRODUCTION=yes (and SEED_COMPANY) to seed the demo company',
+    );
+  if (!companyWanted)
+    throw new Refusal('Set SEED_COMPANY to the name or id of the demo company');
+  if (process.env.SEED_CORE_DATABASE_URL?.trim())
+    throw new Refusal(
+      'SEED_CORE_DATABASE_URL is for a local database only: unset it, the company must already be synced here',
+    );
 }
 
 async function main() {
-  if (!url || !isLocal(url) || process.env.NODE_ENV === 'production')
-    throw new Error(
-      'The demo seed only runs on a local database (DATABASE_URL on localhost, not in production)',
-    );
+  // Anything else than « yes » is refused rather than taken for a real run.
+  const dryRun = process.env.SEED_DRY_RUN?.trim() || 'no';
+  if (dryRun !== 'yes' && dryRun !== 'no')
+    throw new Refusal('SEED_DRY_RUN is yes or no');
+  checkTarget();
   const pool = new Pool({ connectionString: url });
   const prisma = new PrismaClient({ adapter: new PrismaPg(pool) });
   try {
-    await prisma.$transaction((tx) => seed(tx), {
-      timeout: 120_000,
-      maxWait: 10_000,
-    });
+    await prisma.$transaction(
+      async (tx) => {
+        await seed(tx);
+        if (dryRun === 'yes') throw new DryRun();
+      },
+      { timeout: TIMEOUT_MS, maxWait: 10_000 },
+    );
+  } catch (error) {
+    if (!(error instanceof DryRun)) throw error;
+    console.log('Dry run: everything was cancelled, nothing is written.');
   } finally {
     await prisma.$disconnect();
     await pool.end();
@@ -2911,6 +3038,6 @@ async function main() {
 }
 
 main().catch((error: unknown) => {
-  console.error(error);
+  console.error(error instanceof Refusal ? error.message : error);
   process.exit(1);
 });

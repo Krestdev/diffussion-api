@@ -6,7 +6,7 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['eslint.config.mjs', 'src/generated/**', 'generated/**', 'dist/**'],
+    ignores: ['eslint.config.mjs', 'src/generated/**', 'generated/**', 'dist/**', 'dist-seed/**'],
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,

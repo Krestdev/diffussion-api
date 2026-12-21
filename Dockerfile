@@ -29,7 +29,10 @@ RUN npm ci --include=dev
 COPY . .
 # prisma.config.ts needs a DATABASE_URL to load; `prisma generate` never connects to it.
 # The Prisma client is generated into src/generated and compiled with the app into dist/.
+# The demo seed (prisma/seed-demo.ts) is compiled too, into dist-seed: it only runs when someone
+# starts it by hand (see the end of this file), never at start.
 RUN DATABASE_URL=postgresql://build:build@localhost:5432/build npm run build \
+ && npm run build:seed \
  && npm prune --omit=dev --ignore-scripts
 
 FROM node:22-alpine AS runtime
@@ -40,6 +43,7 @@ WORKDIR /app
 COPY --from=build --chown=node:node /app/package*.json ./
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
+COPY --from=build --chown=node:node /app/dist-seed ./dist-seed
 # Migrations and prisma.config.ts, applied at start (CMD).
 COPY --from=build --chown=node:node /app/prisma ./prisma
 COPY --from=build --chown=node:node /app/prisma.config.ts ./
@@ -51,3 +55,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
 # date by the app itself at boot). A failed migration stops the start rather than serving a
 # half-ready database.
 CMD ["sh", "-c", "node_modules/.bin/prisma migrate deploy && exec node dist/main"]
+# Demo data for an online demo company (by hand, in this container; never automatic):
+#   SEED_ALLOW_PRODUCTION=yes SEED_COMPANY=<name or id> SEED_DRY_RUN=yes node dist-seed/prisma/seed-demo.js
+# then the same without SEED_DRY_RUN. It refuses a company that already has effets and never
+# deletes anything.

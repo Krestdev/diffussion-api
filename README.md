@@ -57,6 +57,24 @@ $ npm run test:e2e
 $ npm run test:cov
 ```
 
+## Demo data
+
+About three months of invented activity for one company. It runs in one transaction, never deletes
+anything and stops when the company already has effets.
+
+```bash
+# local database
+$ npm run db:seed:demo
+
+# online, in the API container: first a dry run (writes nothing), then the real one
+$ SEED_ALLOW_PRODUCTION=yes SEED_COMPANY="<name or id>" SEED_DRY_RUN=yes node dist-seed/prisma/seed-demo.js
+$ SEED_ALLOW_PRODUCTION=yes SEED_COMPANY="<name or id>" node dist-seed/prisma/seed-demo.js
+```
+
+Online, the company must already be synced from the core and have at least 12 active demo accounts
+(email ending in `.local`): only they and the company's responsible are used. The variables are
+described in `.env.example`.
+
 ## Deployment
 
 When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
