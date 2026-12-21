@@ -24,7 +24,11 @@ jobs:
         
       - name: Install dependencies
         run: npm ci
-        
+
+      # The client is generated, not committed: without it the typed lint rules see `any` everywhere.
+      - name: Generate Prisma Client
+        run: npx prisma generate
+
       - name: Run linter
         run: npm run lint
 
